@@ -1,25 +1,163 @@
 //! Settings from `~/.config/llm-code/config.toml`.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::LazyLock;
 
-use serde::Deserialize;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+const DEFAULT_CONTEXT: usize = 8192;
+
+/// A length of time as Ollama reads it, such as 30m or 1h30m.
+static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?(\d+(\.\d+)?(ms|s|m|h))+$").unwrap());
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub model: Option<String>,
     pub ollama_url: String,
-    /// Context window in tokens.
-    pub context: usize,
     /// Seconds before a command is stopped.
     pub command_timeout: u64,
+    // The same settings as `ModelConfig`, for all models. Serde cannot reject
+    // unknown names together with `flatten`, so they are repeated here.
+    context: Option<usize>,
+    think: Option<Think>,
+    keep_alive: Option<KeepAlive>,
+    options: ModelOptions,
+    /// Settings for single models, by name.
+    models: BTreeMap<String, ModelConfig>,
+    /// From the command line or the chat. These win over the file.
+    #[serde(skip)]
+    pub chosen: ModelConfig,
+}
+
+/// What can be set for a model. Anything left out is up to the next level: the
+/// general settings, and then the model itself.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    /// Context window in tokens.
+    pub context: Option<usize>,
+    pub think: Option<Think>,
+    pub keep_alive: Option<KeepAlive>,
+    pub options: ModelOptions,
+}
+
+/// On, off, or a level the model defines.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Think {
+    Switch(bool),
+    Level(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum KeepAlive {
+    Seconds(i64),
+    Duration(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Stop {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Ollama's options for how a model picks its words.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_last_n: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop: Option<Stop>,
+    // Known to Ollama but managed by the app. Listed to explain that.
+    #[serde(skip_serializing)]
+    num_ctx: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    num_predict: Option<toml::Value>,
+}
+
+/// The settings to use for one model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub context: usize,
+    pub think: Option<Think>,
+    pub keep_alive: Option<KeepAlive>,
+    /// Only what was set; the rest is up to the model.
+    pub options: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { context: DEFAULT_CONTEXT, think: None, keep_alive: None, options: Map::new() }
+    }
+}
+
+impl Think {
+    /// Reads what a user typed.
+    pub fn parse(text: &str) -> Self {
+        match text.trim().to_lowercase().as_str() {
+            "on" | "true" | "yes" => Self::Switch(true),
+            "off" | "false" | "no" => Self::Switch(false),
+            _ => Self::Level(text.trim().into()),
+        }
+    }
+
+    /// Why a model that accepts `values` cannot use this setting. Ollama itself
+    /// ignores levels it does not know. No values means the model does not say.
+    pub fn problem(&self, values: &[Value]) -> Option<String> {
+        if values.is_empty() || values.contains(&json!(self)) {
+            return None;
+        }
+        let known: Vec<_> = values.iter().filter_map(|v| serde_json::from_value::<Self>(v.clone()).ok()).collect();
+        let known = known.iter().map(Self::to_string).collect::<Vec<_>>().join(", ");
+        Some(format!("This model does not have the thinking setting \"{self}\". It has: {known}."))
+    }
+}
+
+impl fmt::Display for Think {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Switch(true) => "on",
+            Self::Switch(false) => "off",
+            Self::Level(level) => level,
+        })
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { model: None, ollama_url: "http://localhost:11434".into(), context: 8192, command_timeout: 120 }
+        Self {
+            model: None,
+            ollama_url: "http://localhost:11434".into(),
+            command_timeout: 120,
+            context: None,
+            think: None,
+            keep_alive: None,
+            options: ModelOptions::default(),
+            models: BTreeMap::new(),
+            chosen: ModelConfig::default(),
+        }
     }
 }
 
@@ -32,12 +170,69 @@ impl Config {
         }
     }
 
-    pub fn check(&self) -> Result<(), String> {
-        if self.context < 2048 {
-            return Err("The context size must be at least 2048 tokens.".into());
+    fn general(&self) -> ModelConfig {
+        ModelConfig {
+            context: self.context,
+            think: self.think.clone(),
+            keep_alive: self.keep_alive.clone(),
+            options: self.options.clone(),
         }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
         if self.command_timeout == 0 {
             return Err("The command timeout must be at least 1 second.".into());
+        }
+        self.chosen.check()?;
+        self.general().check()?;
+        for (name, model) in &self.models {
+            model.check().map_err(|e| format!("In the settings for {name}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// What to use for `model`: first what was chosen for this run, then its own
+    /// section, then the general settings.
+    pub fn settings(&self, model: &str) -> Settings {
+        let full = |name: &str| if name.contains(':') { name.to_string() } else { format!("{name}:latest") };
+        let own = self.models.iter().find(|(name, _)| full(name) == full(model)).map(|(_, m)| m.clone());
+        let mut settings = Settings::default();
+        for level in [self.general(), own.unwrap_or_default(), self.chosen.clone()] {
+            settings.context = level.context.unwrap_or(settings.context);
+            settings.think = level.think.or(settings.think);
+            settings.keep_alive = level.keep_alive.or(settings.keep_alive);
+            if let Value::Object(options) = json!(level.options) {
+                settings.options.extend(options);
+            }
+        }
+        settings
+    }
+}
+
+impl ModelConfig {
+    fn check(&self) -> Result<(), String> {
+        let o = &self.options;
+        if self.context.is_some_and(|c| c < 2048) {
+            return Err("The context size must be at least 2048 tokens.".into());
+        }
+        if o.num_ctx.is_some() {
+            return Err("Use context instead of num_ctx, outside of options.".into());
+        }
+        if o.num_predict.is_some() {
+            return Err("num_predict cannot be set. The reply gets all the room left in the context.".into());
+        }
+        if o.temperature.is_some_and(|t| t < 0.0) {
+            return Err("temperature must not be negative.".into());
+        }
+        for (name, value) in [("top_p", o.top_p), ("min_p", o.min_p)] {
+            if value.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+                return Err(format!("{name} must be between 0 and 1."));
+            }
+        }
+        if let Some(KeepAlive::Duration(d)) = &self.keep_alive
+            && !DURATION.is_match(d)
+        {
+            return Err(format!("keep_alive \"{d}\" is not a time. Use one such as \"30m\", or -1 for always."));
         }
         Ok(())
     }
@@ -68,10 +263,72 @@ mod tests {
         fs::write(&path, "# mine\ncontext = 4096\n").unwrap();
         save_model(&path, "x\"y:1b").unwrap();
         let c = Config::load(&path).unwrap();
-        assert_eq!((c.model.as_deref(), c.context), (Some("x\"y:1b"), 4096));
+        assert_eq!((c.model.as_deref(), c.settings("any").context), (Some("x\"y:1b"), 4096));
         assert!(fs::read_to_string(&path).unwrap().contains("# mine"));
         fs::write(&path, "contxt = 1").unwrap();
         assert!(Config::load(&path).unwrap_err().contains("contxt"));
-        assert!(Config { context: 10, ..Config::default() }.check().is_err());
+    }
+
+    const FULL: &str = r#"
+context = 4096
+think = false
+keep_alive = "30m"
+[options]
+temperature = 0
+top_k = 10
+[models."big:1b"]
+context = 16384
+think = "high"
+keep_alive = -1
+[models."big:1b".options]
+temperature = 0.5
+stop = ["END"]
+[models.plain]
+think = true
+"#;
+
+    #[test]
+    fn the_nearest_setting_wins() {
+        assert_eq!(Config::default().settings("x"), Settings::default());
+        let mut c: Config = toml::from_str(FULL).unwrap();
+        c.check().unwrap();
+        let s = c.settings("other:1b");
+        assert_eq!((s.context, s.think, json!(s.keep_alive)), (4096, Some(Think::Switch(false)), json!("30m")));
+        assert_eq!(json!(s.options), json!({"temperature": 0.0, "top_k": 10}));
+        let s = c.settings("big:1b");
+        assert_eq!((s.context, s.think, json!(s.keep_alive)), (16384, Some(Think::Level("high".into())), json!(-1)));
+        assert_eq!(json!(s.options), json!({"temperature": 0.5, "top_k": 10, "stop": ["END"]}));
+        assert_eq!(c.settings("plain:latest").think, Some(Think::Switch(true)));
+        c.chosen = ModelConfig { context: Some(2048), think: Some(Think::parse("off")), ..Default::default() };
+        let s = c.settings("big:1b");
+        assert_eq!((s.context, s.think), (2048, Some(Think::Switch(false))));
+    }
+
+    #[test]
+    fn explains_wrong_settings() {
+        let problem = |text: &str| match toml::from_str::<Config>(text) {
+            Ok(c) => c.check().unwrap_err(),
+            Err(e) => e.to_string(),
+        };
+        for (text, part) in [
+            ("[options]\ntemprature = 1", "temprature"),
+            ("[models.a]\ncontxt = 1", "contxt"),
+            ("context = 10", "2048"),
+            ("[options]\nnum_ctx = 4096", "Use context"),
+            ("[models.a.options]\nnum_predict = 5", "settings for a: num_predict"),
+            ("[options]\ntop_p = 3", "top_p"),
+            ("keep_alive = \"30 minutes\"", "30m"),
+        ] {
+            assert!(problem(text).contains(part), "{text}: {}", problem(text));
+        }
+    }
+
+    #[test]
+    fn thinking_must_suit_the_model() {
+        let levels = [json!("low"), json!("high")];
+        assert_eq!(Think::parse("high").problem(&levels), None);
+        assert!(Think::parse("off").problem(&levels).unwrap().contains("It has: low, high."));
+        assert!(Think::parse("high").problem(&[json!(true), json!(false)]).unwrap().contains("on, off"));
+        assert_eq!(Think::parse("on").problem(&[]), None);
     }
 }

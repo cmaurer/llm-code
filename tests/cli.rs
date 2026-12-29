@@ -106,3 +106,28 @@ fn saved_commands_become_the_prompt() {
     let (out, err) = run("/revew x");
     assert!(!out.status.success() && err.contains("Unknown command /revew") && err.contains("/review"), "{err}");
 }
+
+#[test]
+fn settings_reach_ollama() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join(".config/llm-code");
+    fs::create_dir_all(&folder).unwrap();
+    let fake = serve(vec![text("ok"), text("ok"), text("ok")]);
+    let args = ["-p", "hi", "-m", "tiny:1b", "--url", &fake.url];
+    let sent = |n: usize| fake.chats.lock().unwrap()[n].clone();
+
+    run(&dir, &args, &[]);
+    let options = sent(0)["options"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(options, ["num_ctx", "num_predict"]); // the model's own defaults apply
+    assert!(sent(0).get("think").is_none() && sent(0).get("keep_alive").is_none());
+
+    let config = "keep_alive = \"30m\"\nthink = true\n[models.\"tiny:1b\"]\ncontext = 4096\nthink = false\n\
+                  [models.\"tiny:1b\".options]\ntemperature = 0.5\n";
+    fs::write(folder.join("config.toml"), config).unwrap();
+    run(&dir, &args, &[]);
+    assert_eq!((&sent(1)["think"], &sent(1)["keep_alive"]), (&false.into(), &"30m".into()));
+    assert_eq!((&sent(1)["options"]["num_ctx"], &sent(1)["options"]["temperature"]), (&4096.into(), &0.5.into()));
+
+    run(&dir, &[&args[..], &["--think", "high", "--context", "2048"]].concat(), &[]);
+    assert_eq!((&sent(2)["think"], &sent(2)["options"]["num_ctx"]), (&"high".into(), &2048.into()));
+}

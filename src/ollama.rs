@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::config::Settings;
 use crate::http::{self, Address, Response};
 use crate::message::{Message, ToolCall};
 
@@ -47,6 +48,8 @@ pub struct ModelInfo {
     pub tools: bool,
     /// Runs on Ollama's servers instead of this machine.
     pub cloud: bool,
+    /// The thinking settings it accepts. Empty if it does not say.
+    pub thinking: Vec<Value>,
 }
 
 pub enum Piece<'a> {
@@ -68,7 +71,7 @@ pub struct ChatRequest<'a> {
     pub model: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a Value,
-    pub context: usize,
+    pub settings: &'a Settings,
     pub max_reply: usize,
 }
 
@@ -93,7 +96,8 @@ impl Client {
     pub fn show(&self, model: &str) -> Result<ModelInfo, Error> {
         let reply = self.json("POST", "/api/show", &json!({"model": model}).to_string())?;
         let tools = reply["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v == "tools"));
-        Ok(ModelInfo { tools, cloud: cloud_name(model) || is_remote(&reply) })
+        let thinking = reply["thinking"]["values"].as_array().cloned().unwrap_or_default();
+        Ok(ModelInfo { tools, thinking, cloud: cloud_name(model) || is_remote(&reply) })
     }
 
     /// The context size Ollama really gave a loaded model.
@@ -107,13 +111,23 @@ impl Client {
 
     /// Runs one model reply, passing pieces to `on_piece` as they arrive.
     pub fn chat(&self, request: &ChatRequest, on_piece: &mut dyn FnMut(Piece)) -> Result<Reply, (Error, String)> {
-        let body = json!({
+        let mut options = request.settings.options.clone();
+        options.insert("num_ctx".into(), json!(request.settings.context));
+        options.insert("num_predict".into(), json!(request.max_reply));
+        let mut body = json!({
             "model": request.model,
             "messages": request.messages,
             "tools": request.tools,
             "stream": true,
-            "options": {"num_ctx": request.context, "num_predict": request.max_reply, "temperature": 0.2},
+            "options": options,
         });
+        // Left out unless set, so that the model's own defaults apply.
+        if let Some(think) = &request.settings.think {
+            body["think"] = json!(think);
+        }
+        if let Some(time) = &request.settings.keep_alive {
+            body["keep_alive"] = json!(time);
+        }
         let mut reply = Reply::default();
         match self.stream(&body.to_string(), &mut reply, on_piece) {
             Ok(()) => Ok(reply),
