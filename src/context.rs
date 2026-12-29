@@ -51,12 +51,6 @@ pub struct Trimmed {
     pub dropped: usize,
 }
 
-impl Trimmed {
-    pub fn any(&self) -> bool {
-        self.stubbed + self.dropped > 0
-    }
-}
-
 /// Once `messages` exceed `limit` tokens, shrinks them to `target` where
 /// possible. Going well below the limit matters: every trim changes text Ollama
 /// has already read, which it must then read again. The system prompt
@@ -138,7 +132,7 @@ mod tests {
     #[test]
     fn leaves_small_conversations_alone() {
         let mut m = chat();
-        assert!(!trim(&mut m, &Meter::new(0), 10_000, 10_000).any());
+        assert_eq!(trim(&mut m, &Meter::new(0), 10_000, 10_000), Trimmed::default());
         assert_eq!(m, chat());
     }
 
