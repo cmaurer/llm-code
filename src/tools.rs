@@ -279,6 +279,21 @@ fn done(summary: String, result: String) -> Prepared {
     Prepared::Done { summary, result: clean(&result) }
 }
 
+/// A short list of project files, so the model starts from real names.
+pub fn overview(root: &Path) -> String {
+    let mut out = String::new();
+    let entries = walk(root).max_depth(Some(4)).build().flatten().take(500);
+    for entry in entries.filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
+        let name = clean(&scope::relative(root, entry.path()));
+        if out.len() + name.len() > 800 {
+            out.push_str("(more files not listed)\n");
+            break;
+        }
+        let _ = writeln!(out, "{name}");
+    }
+    out
+}
+
 /// Respects .gitignore even outside a git repository; shows dotfiles but not .git.
 fn walk(path: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(path);

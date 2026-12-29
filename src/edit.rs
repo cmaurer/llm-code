@@ -91,7 +91,16 @@ fn by_line(content: &str, old: &str, new: &str) -> Result<String, String> {
         .map(|(i, _)| i)
         .collect();
     let start = match hits[..] {
-        [] => return Err(not_found(&file, want[0])),
+        [] => {
+            let mut error = not_found(&file, want[0]);
+            if want.len() > 3 {
+                error.push_str(
+                    "\nDo not send the same edit again. Use only 1 to 3 lines as old_text. To add code, \
+                     use one existing line as old_text, and put that line plus the new code in new_text.",
+                );
+            }
+            return Err(error);
+        }
         [one] => one,
         _ => return Err(ambiguous(&hits.iter().map(|i| i + 1).collect::<Vec<_>>())),
     };
@@ -208,6 +217,8 @@ mod tests {
     fn missing_text_shows_the_closest_lines() {
         let e = apply(SRC, "    tow();", "x").unwrap_err();
         assert!(e.contains("two();"), "{e}");
+        let long = apply(SRC, "fn b() {\n    one();\n}\nfn a() {\n", "x").unwrap_err();
+        assert!(long.contains("only 1 to 3 lines") && !e.contains("only 1 to 3 lines"), "{long}");
         assert!(apply(SRC, "", "x").unwrap_err().contains("empty"));
         assert!(apply(SRC, "two", "two").is_err());
     }

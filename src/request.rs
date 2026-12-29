@@ -35,9 +35,9 @@ pub fn definitions() -> Value {
         ),
         tool(
             "edit_file",
-            "Replace one piece of text in a file. Read the file first.",
+            "Replace a few lines in a file. Read the file first. To add code, replace one line with itself plus the new code.",
             json!({"path": text("Path relative to the project"),
-                "old_text": text("Exact text to replace, copied from the file. Must occur only once"),
+                "old_text": text("The 1 to 3 lines to replace, copied exactly. Must occur only once"),
                 "new_text": text("Text to put in its place")}),
             json!(["path", "old_text", "new_text"])
         ),

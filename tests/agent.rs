@@ -189,6 +189,7 @@ fn project_instructions_and_prompt_size() {
         chats[0]["messages"][0]["content"].as_str().unwrap().len() + chats[0]["tools"].to_string().len()
     };
     assert!(size < 3_900, "{size}");
+    assert!(w.fake.chats.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().contains("\na.txt"));
     // Small models garble long absolute paths, so they are never given one.
     let first = w.fake.chats.lock().unwrap()[0].to_string();
     assert!(!first.contains(w.dir.path().file_name().unwrap().to_str().unwrap()));

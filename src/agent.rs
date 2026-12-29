@@ -13,7 +13,7 @@ use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
 use crate::request;
 use crate::session::Session;
 use crate::text::clip;
-use crate::tools::{Pending, Prepared, Toolbox};
+use crate::tools::{Pending, Prepared, Toolbox, overview};
 
 const STEP_LIMIT: usize = 25;
 const REPEAT_LIMIT: usize = 3;
@@ -345,6 +345,12 @@ fn system_prompt(project: &Path, ui: &mut dyn Ui) -> String {
          - Only say something works if a tool result showed it. When done, reply with a short summary.",
         if cfg!(target_os = "macos") { "macOS" } else { "Linux" }
     );
+    let files = overview(project);
+    if files.is_empty() {
+        prompt.push_str("\n\nThe project folder is empty.");
+    } else {
+        prompt.push_str(&format!("\n\nFiles in the project when this chat started:\n{files}"));
+    }
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let Ok(text) = std::fs::read_to_string(project.join(name)) else { continue };
         let shown = clip(text.trim(), MAX_INSTRUCTIONS);

@@ -73,7 +73,22 @@ fn attempt(model: &str, task: &Task) -> (bool, Duration, String) {
     fs::write(dir.join("tests/shop.rs"), TESTS).unwrap();
     let log = fs::File::create(home.path().join("log")).unwrap();
     let start = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_llm-code"))
+    // Every command is approved here, so keep the model away from real files.
+    let base = home.path().canonicalize().unwrap();
+    fs::create_dir(base.join("tmp")).unwrap();
+    let mut command = if cfg!(target_os = "macos") {
+        let rules = format!(
+            "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath {base:?}) (subpath \"/dev\"))\
+             (deny network-outbound)(allow network-outbound (remote ip \"localhost:11434\"))"
+        );
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &rules, env!("CARGO_BIN_EXE_llm-code")]);
+        c
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_llm-code"))
+    };
+    let mut child = command
+        .env("TMPDIR", base.join("tmp"))
         .args(["--yes", "--timeout", "30", "-m", model, "-p", task.prompt])
         .env("HOME", home.path())
         .current_dir(&dir)
@@ -90,7 +105,12 @@ fn attempt(model: &str, task: &Task) -> (bool, Duration, String) {
     let took = start.elapsed();
     let read = |f: &str| fs::read_to_string(home.path().join(f)).unwrap();
     let answer = read("answer");
-    ((task.check)(&dir, &answer), took, format!("{}\nANSWER: {answer}", read("log")))
+    let sessions = fs::read_dir(base.join(".local/share/llm-code/sessions")).into_iter().flatten().flatten();
+    let edits: String = sessions
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .flat_map(|t| t.lines().filter(|l| l.contains("old_text")).map(|l| format!("{l}\n")).collect::<Vec<_>>())
+        .collect();
+    ((task.check)(&dir, &answer), took, format!("{}\nANSWER: {answer}\nEDITS:\n{edits}", read("log")))
 }
 
 #[test]
