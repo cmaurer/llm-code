@@ -40,6 +40,10 @@ current reply or command.
     context = 8192          # tokens; more uses more memory and is slower
     command_timeout = 120   # seconds
 
+The context is how much the model can keep in mind at once, including the files
+it reads. If you are told its memory is full, ask about fewer files at a time or
+raise `context`. `lfm3:1.7b` handles 16384 well on an 8 GB Mac.
+
 Put project-specific instructions in `AGENTS.md` (or `CLAUDE.md`). Keep them
 short: about the first 3,500 characters are used.
 

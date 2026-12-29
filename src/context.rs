@@ -49,12 +49,17 @@ impl Trimmed {
     }
 }
 
-/// Shrinks `messages` to `budget` tokens where possible. The system prompt
+/// Once `messages` exceed `limit` tokens, shrinks them to `target` where
+/// possible. Going well below the limit matters: every trim changes text Ollama
+/// has already read, which it must then read again. The system prompt
 /// (first message), the current request (last user message) and the newest
 /// message always stay as they are.
-pub fn trim(messages: &mut Vec<Message>, meter: &Meter, budget: usize) -> Trimmed {
+pub fn trim(messages: &mut Vec<Message>, meter: &Meter, limit: usize, target: usize) -> Trimmed {
     let mut done = Trimmed::default();
-    let over = |m: &[Message]| meter.estimate(m) > budget;
+    if meter.estimate(messages) <= limit {
+        return done;
+    }
+    let over = |m: &[Message]| meter.estimate(m) > target;
 
     for i in 1..messages.len().saturating_sub(1) {
         if !over(messages) {
@@ -110,24 +115,24 @@ mod tests {
     #[test]
     fn leaves_small_conversations_alone() {
         let mut m = chat();
-        assert!(!trim(&mut m, &Meter::new(0), 10_000).any());
+        assert!(!trim(&mut m, &Meter::new(0), 10_000, 10_000).any());
         assert_eq!(m, chat());
     }
 
     #[test]
     fn stubs_oldest_results_first() {
         let mut m = chat();
-        assert_eq!(trim(&mut m, &Meter::new(0), 2_300), Trimmed { stubbed: 1, dropped: 0 });
+        assert_eq!(trim(&mut m, &Meter::new(0), 2_300, 2_300), Trimmed { stubbed: 1, dropped: 0 });
         assert!(m[3].content.contains("removed") && m[7].content.len() == 3500);
     }
 
     #[test]
     fn then_drops_old_exchanges_but_keeps_the_request() {
         let mut m = chat();
-        let t = trim(&mut m, &Meter::new(0), 1_080);
+        let t = trim(&mut m, &Meter::new(0), 1_080, 1_080);
         assert_eq!((t.stubbed, t.dropped), (2, 4));
         assert_eq!((m[0].content.as_str(), m[1].content.as_str()), ("sys", "second"));
-        trim(&mut m, &Meter::new(0), 1);
+        trim(&mut m, &Meter::new(0), 1, 1);
         let roles: Vec<_> = m.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool"]);
     }
