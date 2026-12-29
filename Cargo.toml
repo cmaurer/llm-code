@@ -16,7 +16,7 @@ name = "llm_code"
 ignore = "0.4.35"
 libc = "0.2.192"
 regex = "1.13.2"
-rustyline = "19.0.0"
+rustyline = { version = "19.0.0", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 similar = "3.3.0"

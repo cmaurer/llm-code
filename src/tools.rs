@@ -29,6 +29,15 @@ pub struct Toolbox {
     interrupt: &'static AtomicBool,
     /// Contents of files as the model last saw them.
     seen: HashMap<PathBuf, String>,
+    /// File changes made so far, grouped by request, for `undo`.
+    changes: Vec<Vec<Change>>,
+}
+
+struct Change {
+    path: PathBuf,
+    shown: String,
+    before: Option<String>,
+    after: String,
 }
 
 #[derive(Debug)]
@@ -50,7 +59,7 @@ pub enum Pending {
 impl Toolbox {
     /// `root` must be canonical.
     pub fn new(root: PathBuf, timeout: Duration, interrupt: &'static AtomicBool) -> Self {
-        Self { root, timeout, cap: 6_000, interrupt, seen: HashMap::new() }
+        Self { root, timeout, cap: 6_000, interrupt, seen: HashMap::new(), changes: Vec::new() }
     }
 
     /// Limits results to a share of a context of `tokens`.
@@ -102,6 +111,49 @@ impl Toolbox {
         }
     }
 
+    /// Starts a new group of changes for `undo`.
+    pub fn next_request(&mut self) {
+        if self.changes.last().is_none_or(|c| !c.is_empty()) {
+            self.changes.push(Vec::new());
+        }
+    }
+
+    /// Reverses the file changes of the last request that made any: all of them,
+    /// or none if a file has changed since. Returns each file and what was done.
+    pub fn undo(&mut self) -> Result<Vec<(String, String)>, String> {
+        while self.changes.last().is_some_and(Vec::is_empty) {
+            self.changes.pop();
+        }
+        let request = self.changes.last().ok_or("Nothing to undo.")?;
+        // A file edited more than once goes back to how it was before the first edit.
+        let mut files: Vec<(&Change, &Change)> = Vec::new();
+        for change in request {
+            match files.iter_mut().find(|(first, _)| first.path == change.path) {
+                Some((_, last)) => *last = change,
+                None => files.push((change, change)),
+            }
+        }
+        for (_, last) in &files {
+            if !load(&last.path, &last.shown).is_ok_and(|now| now == last.after) {
+                return Err(format!("{} has changed since that edit, so nothing was undone.", last.shown));
+            }
+        }
+        let mut done = Vec::new();
+        for (first, _) in files {
+            let shown = &first.shown;
+            let result = match &first.before {
+                Some(text) => save(&first.path, text).map(|()| format!("Restored {shown}")),
+                None => {
+                    fs::remove_file(&first.path).map(|()| format!("Deleted {shown}, which that request had created"))
+                }
+            };
+            self.seen.remove(&first.path);
+            done.push((shown.clone(), result.map_err(|e| format!("Could not undo {shown}: {e}"))?));
+        }
+        self.changes.pop();
+        Ok(done)
+    }
+
     /// Makes an approved change. Returns a summary and the result for the model.
     pub fn commit(&mut self, pending: Pending) -> Result<(String, String), String> {
         match pending {
@@ -111,8 +163,14 @@ impl Toolbox {
                     return Err(format!("{shown} changed while waiting for approval. Read it again."));
                 }
                 save(&path, &after).map_err(|e| format!("Could not write {shown}: {e}"))?;
-                self.seen.insert(path, after);
+                self.seen.insert(path.clone(), after.clone());
                 let verb = if before.is_some() { "Updated" } else { "Created" };
+                if self.changes.is_empty() {
+                    self.changes.push(Vec::new());
+                }
+                if let Some(request) = self.changes.last_mut() {
+                    request.push(Change { path, shown: shown.clone(), before, after });
+                }
                 Ok((format!("{verb} {shown}"), format!("{verb} {shown}.")))
             }
             Pending::Run { command } => {
@@ -299,6 +357,15 @@ pub fn overview(root: &Path) -> String {
         let _ = writeln!(out, "{name}");
     }
     out
+}
+
+/// The project's files for completion. Limited, so that Tab stays quick.
+pub fn files(root: &Path) -> Vec<String> {
+    let entries = walk(root).build().flatten().take(20_000);
+    let files = entries.filter(|e| e.file_type().is_some_and(|t| t.is_file()));
+    let names = files.map(|e| scope::relative(root, e.path()));
+    // Names that cannot be typed as a mention.
+    names.filter(|n| !n.contains('"') && !n.contains(char::is_control)).collect()
 }
 
 /// Respects .gitignore even outside a git repository; shows dotfiles but not .git.

@@ -28,8 +28,17 @@ Ready-made binaries for macOS and Linux are attached to each
 
 With `-p`, edits and commands are refused unless you add `--yes`.
 
-In the chat: `/model`, `/clear`, `/context`, `/help`, `/exit`. Ctrl-C stops the
-current reply or command.
+In the chat:
+
+- `@src/main.rs` includes that file in your message, so the model does not have
+  to look for it. Tab completes the path. Use `@"my file.md"` for spaces.
+- `!cargo test` runs a command yourself, without asking, and shows the model the
+  result with your next message.
+- `/undo` reverses the file edits of the last request that made any. Repeat it to
+  go further back, until you exit. It does not reverse what commands did, and it
+  changes nothing if one of the files was edited since.
+- `/model`, `/clear`, `/context`, `/help` and `/exit` do what they say.
+- Ctrl-C stops the current reply or command.
 
 ## Your own commands
 
@@ -53,8 +62,8 @@ Then type `/review src/main.rs`, or run `llm-code -p "/review src/main.rs"`.
 words or "quoted parts". Both header lines are optional. If a project and a
 personal command share a name, the project's is used. `/help` lists them all.
 
-Simple Claude Code commands can be copied over as they are. Running shell commands with
-`` !`...` `` and including files with `@` are not supported.
+Simple Claude Code commands can be copied over as they are, including ones that
+name files with `@`. Running shell commands with `` !`...` `` is not supported.
 
 ## Settings
 

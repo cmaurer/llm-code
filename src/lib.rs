@@ -3,11 +3,13 @@
 pub mod agent;
 pub mod command;
 pub mod commands;
+pub mod complete;
 pub mod condense;
 pub mod config;
 pub mod context;
 pub mod edit;
 pub mod http;
+pub mod mentions;
 pub mod message;
 pub mod ollama;
 pub mod request;

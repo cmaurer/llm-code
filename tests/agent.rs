@@ -264,3 +264,81 @@ fn project_instructions_and_prompt_size() {
     assert!(system.contains("agent rules") && !system.contains("claude rules") && system.len() < 5_500);
     assert!(w.ui.notices.contains("AGENTS.md is long"));
 }
+
+#[test]
+fn undo_reverses_the_last_request_and_tells_the_model() {
+    let new = |text: &str| call("write_file", json!({"path": "new.txt", "content": text}));
+    let script = vec![edit("one", "1"), text("a"), edit("two", "2"), new("x"), text("b"), text("c")];
+    let mut w = World::new(script, &[Approval::Yes; 3]);
+    let mut a = w.agent();
+    a.turn("first", &mut w.ui).unwrap();
+    a.turn("second", &mut w.ui).unwrap();
+    assert_eq!(w.file(), "1\n2\n");
+    let created = w.dir.path().join("p/new.txt");
+    assert!(created.exists());
+    assert_eq!(a.undo().unwrap(), ["Restored a.txt", "Deleted new.txt, which that request had created"]);
+    assert_eq!((w.file().as_str(), created.exists()), ("1\ntwo\n", false));
+    a.turn("third", &mut w.ui).unwrap();
+    let sent = w.sent(5)["content"].as_str().unwrap().to_string();
+    assert!(sent.contains("undid") && sent.contains("a.txt, new.txt") && sent.ends_with("third"), "{sent}");
+    a.undo().unwrap();
+    assert_eq!(w.file(), "one\ntwo\n");
+    assert!(a.undo().unwrap_err().contains("Nothing to undo"));
+}
+
+#[test]
+fn undo_keeps_changes_made_by_others() {
+    let new = call("write_file", json!({"path": "new.txt", "content": "x"}));
+    let mut w = World::new(vec![edit("one", "1"), new, text("a")], &[Approval::Yes; 2]);
+    let mut a = w.agent();
+    a.turn("x", &mut w.ui).unwrap();
+    fs::write(w.dir.path().join("p/a.txt"), "1\ntwo\nmine\n").unwrap();
+    assert!(a.undo().unwrap_err().contains("a.txt has changed since"));
+    assert_eq!(w.file(), "1\ntwo\nmine\n");
+    assert!(w.dir.path().join("p/new.txt").exists(), "all or nothing");
+    fs::write(w.dir.path().join("p/a.txt"), "1\ntwo\n").unwrap();
+    a.undo().unwrap(); // still possible once the file is back
+    assert_eq!(w.file(), "one\ntwo\n");
+}
+
+#[test]
+fn mentioned_files_are_read_up_front() {
+    let mut w = World::new(vec![text("ok"), text("ok")], &[]);
+    fs::write(w.dir.path().join("p/my notes.md"), "note\n").unwrap();
+    fs::write(w.dir.path().join("secret"), "no").unwrap();
+    let mut a = w.agent();
+    a.turn("explain @a.txt, and @\"my notes.md\" @a.txt for me@example.com with @dataclass", &mut w.ui).unwrap();
+    let sent = w.fake.chats.lock().unwrap()[0]["messages"].as_array().unwrap().clone();
+    let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "tool"]);
+    assert_eq!((&sent[3]["content"], &sent[4]["content"]), (&json!("1\tone\n2\ttwo\n"), &json!("1\tnote\n")));
+    assert!(!w.ui.notices.contains("not included"), "{}", w.ui.notices); // @dataclass is no path
+    a.turn("see @nope.rs and @../secret", &mut w.ui).unwrap();
+    assert!(w.ui.notices.contains("@nope.rs") && w.ui.notices.contains("@../secret"), "{}", w.ui.notices);
+    assert_eq!(w.sent(1)["role"], "user");
+}
+
+#[test]
+fn too_many_mentions_leave_room() {
+    let mut w = World::new(vec![text("ok")], &[]);
+    let names: Vec<_> = (0..8).map(|i| format!("f{i}.txt")).collect();
+    for n in &names {
+        fs::write(w.dir.path().join("p").join(n), "some words here\n".repeat(400)).unwrap();
+    }
+    let request = names.iter().map(|n| format!("@{n} ")).collect::<String>();
+    assert_eq!(w.agent().turn(&request, &mut w.ui).unwrap(), End::Finished);
+    assert!(w.ui.notices.contains("too much at once") && w.ui.notices.contains("@f7.txt"), "{}", w.ui.notices);
+    assert!(!w.ui.notices.contains("forgetting"), "{}", w.ui.notices);
+}
+
+#[test]
+fn the_users_own_commands_are_shared_with_the_model() {
+    let mut w = World::new(vec![text("ok")], &[]);
+    let mut a = w.agent();
+    let shown = a.shell("echo hello; exit 3", &mut w.ui).unwrap();
+    assert!(shown.contains("hello") && shown.contains("exit code 3"), "{shown}");
+    a.turn("why?", &mut w.ui).unwrap();
+    assert_eq!(w.ui.asked, 0); // typed by the user, so no approval
+    let sent = w.fake.chats.lock().unwrap()[0]["messages"].to_string();
+    assert!(sent.contains("echo hello; exit 3") && sent.contains("Command failed (exit code 3)."), "{sent}");
+}

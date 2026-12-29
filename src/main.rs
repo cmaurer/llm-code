@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use llm_code::agent::{Agent, End, Options, Ui};
 use llm_code::commands::{self, Commands};
+use llm_code::complete::Completion;
 use llm_code::config::{self, Config};
 use llm_code::http::Address;
 use llm_code::ollama::{Client, Error};
@@ -33,6 +34,9 @@ Options:
 Settings file: ~/.config/llm-code/config.toml";
 
 const HELP: &str = "\
+@path           include a file in your message (Tab completes it)
+!command        run a command yourself and show the model the result
+/undo           reverse the file edits of the last request that made any
 /model [name]   switch model until you exit
 /clear          start a new conversation
 /context        show how full the model's memory is
@@ -115,10 +119,14 @@ fn run() -> Result<ExitCode, String> {
     // SAFETY: the handler only stores to an atomic.
     unsafe { libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t) };
 
+    let personal = home.join(".config/llm-code/commands");
     let client = Client::new(Address::parse(&config.ollama_url)?, &INTERRUPT);
     let mut ui = match args.prompt {
         Some(_) => Terminal::single_task(args.yes),
-        None => Terminal::interactive(args.yes)?,
+        None => {
+            let completion = Completion { project: project.clone(), personal: personal.clone() };
+            Terminal::interactive(args.yes, completion)?
+        }
     };
     let model = match config.model {
         Some(model) => {
@@ -133,7 +141,6 @@ fn run() -> Result<ExitCode, String> {
             model
         }
     };
-    let personal = home.join(".config/llm-code/commands");
     let options = Options {
         model,
         context: config.context,
@@ -188,8 +195,25 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, perso
         }
         ui.remember(line);
         INTERRUPT.store(false, Ordering::Relaxed);
+        if let Some(command) = line.strip_prefix('!') {
+            match command.trim() {
+                "" => ui.notice("Type a command after the !, such as !git status."),
+                command => match agent.shell(command, ui) {
+                    Ok(output) => {
+                        ui.output(&output);
+                        show_usage(agent, ui);
+                    }
+                    Err(e) => ui.notice(&e),
+                },
+            }
+            continue;
+        }
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match word {
+            "/undo" => match agent.undo() {
+                Ok(done) => done.iter().for_each(|d| ui.say(&visible(d))),
+                Err(e) => ui.notice(&e),
+            },
             "/exit" | "/quit" => return,
             "/help" => {
                 ui.say(HELP);
