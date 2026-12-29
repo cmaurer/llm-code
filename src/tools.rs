@@ -33,7 +33,10 @@ pub struct Toolbox {
 #[derive(Debug)]
 pub enum Prepared {
     /// Finished: a summary for the user and the result for the model.
-    Done { summary: String, result: String },
+    Done {
+        summary: String,
+        result: String,
+    },
     NeedsApproval(Pending),
 }
 

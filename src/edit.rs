@@ -42,8 +42,7 @@ fn replace(content: &str, old: &str, new: &str) -> Result<String, String> {
 }
 
 fn exact(content: &str, old: &str, new: &str) -> Result<Option<String>, String> {
-    let lines: Vec<usize> =
-        content.match_indices(old).map(|(i, _)| content[..i].matches('\n').count() + 1).collect();
+    let lines: Vec<usize> = content.match_indices(old).map(|(i, _)| content[..i].matches('\n').count() + 1).collect();
     match lines.len() {
         0 => Ok(None),
         1 => Ok(Some(content.replacen(old, new, 1))),

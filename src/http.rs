@@ -87,7 +87,8 @@ pub fn send(
 
     let mut wire = Wire { stream, buffer: Vec::new(), idle, interrupt };
     let status_line = wire.line()?;
-    let status = status_line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| invalid("bad status line"))?;
+    let status =
+        status_line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| invalid("bad status line"))?;
     let mut framing = Framing::UntilClose;
     loop {
         let line = wire.line()?.to_ascii_lowercase();
@@ -107,9 +108,8 @@ pub fn send(
 
 fn connect(address: &Address) -> io::Result<TcpStream> {
     let mut last = io::Error::new(ErrorKind::NotFound, "address not found");
-    let lookup = (address.host.as_str(), address.port)
-        .to_socket_addrs()
-        .map_err(|e| io::Error::new(ErrorKind::NotFound, e));
+    let lookup =
+        (address.host.as_str(), address.port).to_socket_addrs().map_err(|e| io::Error::new(ErrorKind::NotFound, e));
     for addr in lookup? {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
             Ok(stream) => return Ok(stream),

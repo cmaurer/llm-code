@@ -35,7 +35,10 @@ const TASKS: &[Task] = &[
         name: "add",
         prompt: "Add a public function `is_even(n: i32) -> bool` to src/lib.rs.",
         check: |dir, _| {
-            cargo_test(dir, "#[test]\nfn t() { assert!(shop::is_even(-2) && !shop::is_even(3) && shop::MAX_RETRIES == 7); }\n")
+            cargo_test(
+                dir,
+                "#[test]\nfn t() { assert!(shop::is_even(-2) && !shop::is_even(3) && shop::MAX_RETRIES == 7); }\n",
+            )
         },
     },
     Task {

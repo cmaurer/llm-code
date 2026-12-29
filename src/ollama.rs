@@ -159,15 +159,14 @@ impl Client {
     }
 
     fn send(&self, method: &str, path: &str, body: &str, idle: Option<Duration>) -> Result<Response, Error> {
-        let mut response =
-            http::send(&self.address, method, path, body, idle, self.interrupt).map_err(|e| match e.kind() {
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound => Error::NotRunning(self.address.to_string()),
-                _ if self.interrupt.load(Ordering::Relaxed) => Error::Interrupted,
-                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
-                    Error::NotRunning(self.address.to_string())
-                }
-                _ => self.lost(e),
-            })?;
+        let mut response = http::send(&self.address, method, path, body, idle, self.interrupt).map_err(|e| match e
+            .kind()
+        {
+            ErrorKind::ConnectionRefused | ErrorKind::NotFound => Error::NotRunning(self.address.to_string()),
+            _ if self.interrupt.load(Ordering::Relaxed) => Error::Interrupted,
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => Error::NotRunning(self.address.to_string()),
+            _ => self.lost(e),
+        })?;
         if response.status == 200 {
             return Ok(response);
         }

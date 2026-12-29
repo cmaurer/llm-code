@@ -102,9 +102,7 @@ pub fn parse(name: &str, arguments: &Value) -> Result<Request, String> {
             old_text: args.text("old_text", &["old_string", "old_str", "old"])?,
             new_text: args.text("new_text", &["new_string", "new_str", "new"])?,
         },
-        "write_file" => {
-            Request::Write { path: path()?, content: args.text("content", &["contents", "text"])? }
-        }
+        "write_file" => Request::Write { path: path()?, content: args.text("content", &["contents", "text"])? },
         _ => {
             let command = args.text("command", &["cmd", "script"])?;
             if command.trim().is_empty() {
@@ -205,10 +203,7 @@ mod tests {
         let read = Request::Read { path: "a.rs".into(), start_line: 12 };
         assert_eq!(parse("read_file", &json!(r#"{"path":"a.rs","start_line":"12"}"#)).unwrap(), read);
         assert_eq!(parse("Read", &json!({"file_path": "a.rs", "start_line": 12.0})).unwrap(), read);
-        assert_eq!(
-            parse("list_dir", &json!({})).unwrap(),
-            Request::Read { path: ".".into(), start_line: 1 }
-        );
+        assert_eq!(parse("list_dir", &json!({})).unwrap(), Request::Read { path: ".".into(), start_line: 1 });
         assert_eq!(parse("bash", &json!({"cmd": "ls"})).unwrap(), Request::Run { command: "ls".into() });
         assert_eq!(
             parse("read_file", &json!({"path": "a", "start_line": -4})).unwrap(),
