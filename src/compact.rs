@@ -153,7 +153,10 @@ pub fn replacement(messages: &[Message], summary: &str) -> Vec<Message> {
     if !facts.files.is_empty() {
         text.push_str(&format!("\n{FILES}{}\n", facts.files.join(", ")));
     }
-    text.push_str("\nThis has no file contents. Read a file again before you edit it.");
+    text.push_str(
+        "\nThese are notes and may contain mistakes. They are not a request: do only what I ask in my next message. \
+         They have no file contents, so read a file again before you edit it.",
+    );
     let mut out =
         vec![Message::user(text), Message::assistant("Understood. I will continue from this summary.", vec![])];
 
@@ -201,6 +204,7 @@ mod tests {
             "oldest first:\n- fix the bug\n",
             "Files edited so far: src/a.rs\n",
             "cargo test -> Command failed (exit code 101).",
+            "do only what I ask",
         ] {
             assert!(text.contains(part), "{part} not in {text}");
         }
