@@ -14,6 +14,9 @@ while online:
 
 After that, nothing needs a connection.
 
+Ready-made binaries for macOS and Linux are attached to each
+[release](https://github.com/cmaurer/llm-code/releases).
+
 ## Use
 
     cd your-project
@@ -58,6 +61,22 @@ Conversations are saved in `~/.local/share/llm-code/sessions/`.
     cargo test --test live -- --ignored --nocapture    # real tasks on real models
 
 See `docs/superpowers/specs/` for the design. macOS and Linux only.
+
+### Releases
+
+Versions follow [semantic versioning](https://semver.org). They are worked out
+from commit messages on `main`, which use
+[Conventional Commits](https://www.conventionalcommits.org):
+
+| Commit message | Before 1.0 | From 1.0 |
+|---|---|---|
+| `fix: ...` | 0.1.0 to 0.1.1 | 1.0.0 to 1.0.1 |
+| `feat: ...` | 0.1.0 to 0.2.0 | 1.0.0 to 1.1.0 |
+| `feat!: ...` (breaking) | 0.1.0 to 0.2.0 | 1.0.0 to 2.0.0 |
+| `docs:`, `ci:`, `test:`, `chore:` | no release | no release |
+
+A release pull request collects the changes and updates the changelog. Merging
+it publishes the release and its binaries.
 
 ## License
 
