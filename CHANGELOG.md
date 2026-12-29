@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/cmaurer/llm-code/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* add /compact to shorten a long conversation ([#16](https://github.com/cmaurer/llm-code/issues/16)) ([03669fe](https://github.com/cmaurer/llm-code/commit/03669fedcb80437c1c333228ce75309ea31ed6a39f7b0cc896e9fcf6f3d3bd72))
+* add model settings, for all models or one at a time ([#18](https://github.com/cmaurer/llm-code/issues/18)) ([1eed293](https://github.com/cmaurer/llm-code/commit/1eed29363799bea78f16d69b110dd717caaa9aaca3517a293cb223839842862a))
+
 ## [0.4.0](https://github.com/cmaurer/llm-code/compare/v0.3.0...v0.4.0) (2026-12-29)
 
 
