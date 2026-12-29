@@ -55,6 +55,8 @@ pub struct Agent {
     context: usize,
     limit: usize,
     limit_known: bool,
+    /// Whether this turn already mentioned that content was dropped.
+    trim_noted: bool,
     toolbox: Toolbox,
     tools: Value,
     messages: Vec<Message>,
@@ -86,6 +88,7 @@ impl Agent {
             context: options.context,
             limit: options.context,
             limit_known: false,
+            trim_noted: false,
             toolbox: Toolbox::new(options.project.clone(), options.command_timeout, interrupt),
             meter: Meter::new(tools.to_string().len()),
             tools,
@@ -143,6 +146,7 @@ impl Agent {
 
     /// Handles one message from the user.
     pub fn turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<End, Error> {
+        self.trim_noted = false;
         self.push(Message::user(input), ui);
         let mut steps = 0;
         let mut last: Option<ToolCall> = None;
@@ -181,8 +185,16 @@ impl Agent {
             }
 
             let mut stopped = false;
+            let before = self.meter.estimate(&self.messages);
             for call in calls {
                 let name = call.function.name.clone();
+                // Leave room for the model to read these results before asking for more.
+                if !stopped && self.meter.estimate(&self.messages) - before > self.limit / 5 {
+                    let later = "Not done yet: too much at once. First write down what you learned from the results \
+                                 above, then call this again.";
+                    self.push(Message::tool(&name, later), ui);
+                    continue;
+                }
                 if stopped {
                     self.push(Message::tool(&name, "Not run: the user stopped."), ui);
                     continue;
@@ -215,9 +227,13 @@ impl Agent {
 
     /// One model reply. `None` if the user stopped it or it cannot fit.
     fn ask(&mut self, ui: &mut dyn Ui) -> Result<Option<Reply>, Error> {
-        let trimmed = trim(&mut self.messages, &self.meter, self.limit * 3 / 4);
-        if trimmed.any() {
-            ui.notice("The conversation is getting long, so older content was removed from the model's memory.");
+        let trimmed = trim(&mut self.messages, &self.meter, self.limit * 3 / 4, self.limit / 2);
+        if trimmed.any() && !std::mem::replace(&mut self.trim_noted, true) {
+            ui.notice(&format!(
+                "The model's memory is full ({}K tokens), so it is forgetting the oldest content as it goes. \
+                 For better results ask about fewer files at a time, or raise --context.",
+                self.limit / 1000
+            ));
         }
         let used = self.meter.estimate(&self.messages);
         if used + 256 > self.limit {
@@ -264,6 +280,13 @@ impl Agent {
         {
             self.limit_known = true;
             self.limit = actual.unwrap_or(self.context).min(self.context);
+            if self.limit < self.context {
+                ui.notice(&format!(
+                    "Ollama is running this model with a context of {} instead of {}. If it was already loaded, \
+                     run `ollama stop {}` and start again.",
+                    self.limit, self.context, self.model
+                ));
+            }
             self.toolbox.fit_context(self.limit);
         }
         Ok(Some(reply))
