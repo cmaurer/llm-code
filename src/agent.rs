@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::context::{Meter, cleared_now, trim};
+use crate::mentions;
 use crate::message::{Message, ToolCall};
 use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
-use crate::request;
+use crate::request::{self, Request};
 use crate::session::Session;
 use crate::superseded;
 use crate::text::clip;
@@ -68,6 +69,8 @@ pub struct Agent {
     allow_edits: bool,
     allow_commands: HashSet<String>,
     interrupt: &'static AtomicBool,
+    /// Files whose edits were undone since the last message.
+    undone: Vec<String>,
 }
 
 pub struct Options {
@@ -100,6 +103,7 @@ impl Agent {
             allow_edits: false,
             allow_commands: HashSet::new(),
             interrupt,
+            undone: Vec::new(),
         };
         agent.set_model(options.model);
         agent
@@ -131,6 +135,7 @@ impl Agent {
         self.messages.truncate(1);
         self.session = None;
         self.toolbox.forget();
+        self.undone.clear();
         self.allow_edits = false;
         self.allow_commands.clear();
     }
@@ -151,7 +156,15 @@ impl Agent {
         // Clearing makes Ollama read everything after it again, so it is done only
         // between requests, and only when it frees a good part of the context.
         self.clear_superseded(self.limit / 8);
-        self.push(Message::user(input), ui);
+        self.toolbox.next_request();
+        let input = if self.undone.is_empty() {
+            input.to_string()
+        } else {
+            let files = std::mem::take(&mut self.undone).join(", ");
+            format!("(I undid your last edits to these files: {files}. Read them again before editing.)\n\n{input}")
+        };
+        self.push(Message::user(&input), ui);
+        self.attach(&input, ui);
         let mut steps = 0;
         let mut last: Option<ToolCall> = None;
         let mut repeats = 0;
@@ -227,6 +240,62 @@ impl Agent {
                 return Ok(End::Stopped);
             }
         }
+    }
+
+    /// Reads the files mentioned in a message, as if the model had asked for them.
+    fn attach(&mut self, input: &str, ui: &mut dyn Ui) {
+        let mut read = Vec::new();
+        let mut skipped = Vec::new();
+        let mut size = 0;
+        for path in mentions::find(input) {
+            let name = mentions::quote(&path);
+            if size / 3 > self.limit / 4 {
+                skipped.push(name);
+                continue;
+            }
+            match self.toolbox.prepare(Request::Read { path: path.clone(), start_line: 1, limit: None }) {
+                Ok(Prepared::Done { summary, result }) => {
+                    ui.tool(&summary);
+                    size += result.len();
+                    read.push((ToolCall::new("read_file", json!({"path": path})), result));
+                }
+                Err(e) if mentions::looks_like_path(&path) => {
+                    ui.notice(&format!(
+                        "{name} was not included. {}",
+                        e.replace(" Use search to find the right path.", "")
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !skipped.is_empty() {
+            let skipped = skipped.join(", ");
+            ui.notice(&format!("Not included, as it is too much at once: {skipped}. The model can still read them."));
+        }
+        if !read.is_empty() {
+            let (calls, results): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+            self.push(Message::assistant("", calls), ui);
+            for result in results {
+                self.push(Message::tool("read_file", result), ui);
+            }
+        }
+    }
+
+    /// Reverses the file edits of the last request that made any.
+    pub fn undo(&mut self) -> Result<Vec<String>, String> {
+        let (files, done): (Vec<_>, Vec<_>) = self.toolbox.undo()?.into_iter().unzip();
+        self.undone.extend(files);
+        Ok(done)
+    }
+
+    /// Runs a command the user typed, and lets the model see the result with the
+    /// next message. Returns the output to show.
+    pub fn shell(&mut self, command: &str, ui: &mut dyn Ui) -> Result<String, String> {
+        let (shown, result) = self.toolbox.commit(Pending::Run { command: command.into() })?;
+        self.push(Message::user("I ran a command myself. This is its result."), ui);
+        self.push(Message::assistant("", vec![ToolCall::new("run_command", json!({"command": command}))]), ui);
+        self.push(Message::tool("run_command", result), ui);
+        Ok(shown)
     }
 
     /// Clears results that newer ones replace, if that frees at least `tokens`.

@@ -2,11 +2,13 @@
 
 use std::io::{IsTerminal, Write};
 
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use rustyline::history::DefaultHistory;
+use rustyline::{CompletionType, Config, Editor};
 use similar::TextDiff;
 
 use crate::agent::{Approval, Ui};
+use crate::complete::Completion;
 use crate::text::{clean, safe, visible};
 use crate::tools::Pending;
 
@@ -27,7 +29,7 @@ pub enum Input {
 
 pub struct Terminal {
     /// `None` when running a single task, where nobody is asked anything.
-    editor: Option<DefaultEditor>,
+    editor: Option<Editor<Completion, DefaultHistory>>,
     /// Approve everything (`--yes`).
     yes: bool,
     color: bool,
@@ -37,8 +39,10 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn interactive(yes: bool) -> Result<Self, String> {
-        let editor = DefaultEditor::new().map_err(|e| format!("Could not set up the terminal: {e}"))?;
+    pub fn interactive(yes: bool, completion: Completion) -> Result<Self, String> {
+        let config = Config::builder().completion_type(CompletionType::List).build();
+        let mut editor = Editor::with_config(config).map_err(|e| format!("Could not set up the terminal: {e}"))?;
+        editor.set_helper(Some(completion));
         Ok(Self { editor: Some(editor), ..Self::single_task(yes) })
     }
 
@@ -64,6 +68,11 @@ impl Terminal {
 
     pub fn say(&mut self, text: &str) {
         self.line(BOLD, text);
+    }
+
+    /// The full output of a command the user ran.
+    pub fn output(&mut self, text: &str) {
+        self.line(DIM, clean(text).trim_end());
     }
 
     fn paint(&self, style: &str, text: &str) -> String {
