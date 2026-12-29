@@ -298,7 +298,8 @@ impl Agent {
                     }
                 },
                 Approval::No => {
-                    return ("The user declined this, so it was not done. Do not repeat it.".into(), false);
+                    return ("The user declined this, so it was not done. Do not repeat it. \
+                             You can still look at files and folders with read_file and search.".into(), false);
                 }
                 Approval::Stop => return ("The user declined this and stopped.".into(), true),
             }
@@ -333,14 +334,16 @@ impl Agent {
 
 fn system_prompt(project: &Path, ui: &mut dyn Ui) -> String {
     let mut prompt = format!(
-        "You are a coding agent working in the project folder {}. You have no internet access.\n\
+        "You are a coding agent working in a project folder on {}. You have no internet access.\n\
+         - Use paths relative to the project folder, such as src/main.rs. Commands already run in that folder.\n\
          - Use the tools to do the task yourself. Do not tell the user to do it.\n\
          - Never guess what a file contains. Find it with search, then use read_file before editing.\n\
+         - Change files with edit_file or write_file, never with shell commands such as sed.\n\
          - Make the smallest change that does what was asked.\n\
          - After changing code, check it with run_command, for example by running the tests.\n\
          - If a tool fails, read the error and try something different.\n\
          - Only say something works if a tool result showed it. When done, reply with a short summary.",
-        project.display()
+        if cfg!(target_os = "macos") { "macOS" } else { "Linux" }
     );
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let Ok(text) = std::fs::read_to_string(project.join(name)) else { continue };

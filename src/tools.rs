@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
+use similar::TextDiff;
 
 use crate::command::{self, End};
 use crate::request::Request;
@@ -64,7 +65,7 @@ impl Toolbox {
             Request::Edit { path, old_text, new_text } => {
                 let full = scope::resolve(&self.root, &path)?;
                 let shown = scope::relative(&self.root, &full);
-                let before = load(&full, &shown)?;
+                let before = self.open(&full, &shown)?;
                 if self.seen.get(&full).is_some_and(|s| *s != before) {
                     return Err(format!("{shown} changed since you read it. Read it again, then edit."));
                 }
@@ -135,7 +136,7 @@ impl Toolbox {
         if full.is_dir() {
             return self.list(&full, &shown);
         }
-        let text = load(&full, &shown)?;
+        let text = self.open(&full, &shown)?;
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
         self.seen.insert(full, text.clone());
@@ -166,6 +167,25 @@ impl Toolbox {
             format!("lines {start_line}-{last} of {total}")
         };
         Ok(done(format!("read {shown} ({range})"), out))
+    }
+
+    /// Loads a file, suggesting the likely one if it does not exist.
+    fn open(&self, full: &Path, shown: &str) -> Result<String, String> {
+        if full.exists() {
+            return load(full, shown);
+        }
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let wanted = name(full);
+        let files = walk(&self.root).build().flatten().take(5_000);
+        let best = files
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| (TextDiff::from_chars(wanted.as_str(), name(e.path()).as_str()).ratio(), e.into_path()))
+            .filter(|(score, _)| *score >= 0.7)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        Err(match best {
+            Some((_, path)) => format!("{shown} does not exist. Did you mean {}?", scope::relative(&self.root, &path)),
+            None => format!("{shown} does not exist. Use search to find the right path."),
+        })
     }
 
     fn list(&self, full: &Path, shown: &str) -> Result<Prepared, String> {
@@ -235,6 +255,9 @@ impl Toolbox {
         }
         if result.is_empty() {
             result = format!("Nothing found for \"{query}\".");
+            if query.contains(' ') {
+                result.push_str(" Try a single word.");
+            }
         }
         Ok(done(summary, result))
     }
@@ -355,6 +378,9 @@ mod tests {
         assert!(read(&mut t, "empty", 1).unwrap().contains("empty"));
         assert!(read(&mut t, "bin", 1).is_err());
         assert!(read(&mut t, "none", 1).unwrap_err().contains("does not exist"));
+        for wrong in [".a.txt", "src/a.txt", "a.text"] {
+            assert!(read(&mut t, wrong, 1).unwrap_err().contains("Did you mean a.txt?"), "{wrong}");
+        }
         assert_eq!(read(&mut t, ".", 1).unwrap(), "a.txt\nbin\nempty\n");
     }
 

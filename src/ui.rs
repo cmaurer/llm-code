@@ -31,7 +31,8 @@ pub struct Terminal {
     /// Approve everything (`--yes`).
     yes: bool,
     color: bool,
-    status_shown: bool,
+    /// The temporary status line on screen, empty if none.
+    status: &'static str,
     line_open: bool,
 }
 
@@ -43,7 +44,7 @@ impl Terminal {
 
     pub fn single_task(yes: bool) -> Self {
         let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
-        Self { editor: None, yes, color, status_shown: false, line_open: false }
+        Self { editor: None, yes, color, status: "", line_open: false }
     }
 
     pub fn input(&mut self, prompt: &str) -> Input {
@@ -75,15 +76,15 @@ impl Terminal {
         eprintln!("{}", self.paint(style, text));
     }
 
-    fn status(&mut self, text: &str) {
-        if self.color && !self.line_open {
+    fn show_status(&mut self, text: &'static str) {
+        if self.color && !self.line_open && self.status != text {
             eprint!("\r\x1b[K{}", self.paint(DIM, text));
-            self.status_shown = true;
+            self.status = text;
         }
     }
 
     fn clear_status(&mut self) {
-        if std::mem::take(&mut self.status_shown) {
+        if !std::mem::take(&mut self.status).is_empty() {
             eprint!("\r\x1b[K");
         }
     }
@@ -91,11 +92,11 @@ impl Terminal {
 
 impl Ui for Terminal {
     fn waiting(&mut self) {
-        self.status("working...");
+        self.show_status("working...");
     }
 
     fn thinking(&mut self) {
-        self.status("thinking...");
+        self.show_status("thinking...");
     }
 
     fn text(&mut self, text: &str) {

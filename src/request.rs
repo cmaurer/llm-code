@@ -22,7 +22,7 @@ pub fn definitions() -> Value {
     json!([
         tool(
             "read_file",
-            "Read a file, or list a folder.",
+            "Read a file, or list a folder (the project folder is .).",
             json!({"path": text("Path relative to the project"),
                 "start_line": {"type": "integer", "description": "First line to read (default 1)"}}),
             json!(["path"])
@@ -60,7 +60,8 @@ pub fn definitions() -> Value {
 fn canonical(name: &str) -> Option<&'static str> {
     let name = name.rsplit(['.', ':']).next().unwrap_or(name).to_lowercase();
     Some(match name.as_str() {
-        "read_file" | "read" | "open_file" | "list_files" | "list_directory" => "read_file",
+        "read_file" | "read" | "open_file" => "read_file",
+        "list_dir" | "list_directory" | "list_files" | "list" | "ls" => "read_file",
         "search" | "grep" | "search_files" | "find_files" | "glob" => "search",
         "edit_file" | "edit" | "str_replace" | "replace" => "edit_file",
         "write_file" | "write" | "create_file" => "write_file",
@@ -82,8 +83,15 @@ pub fn parse(name: &str, arguments: &Value) -> Result<Request, String> {
     };
     let empty = Map::new();
     let args = Args { tool, map: decoded.as_object().unwrap_or(&empty) };
-    let path = || args.text("path", &["file_path", "file", "filename", "filepath"]);
+    let path = || {
+        let path = args.text("path", &["file_path", "file", "filename", "filepath"])?;
+        Ok::<_, String>(path.trim_matches(['"', '\'', '`', ' ']).to_string())
+    };
     Ok(match tool {
+        // A listing call without a path means the project folder.
+        "read_file" if name.to_lowercase().starts_with('l') => {
+            Request::Read { path: path().unwrap_or_else(|_| ".".into()), start_line: 1 }
+        }
         "read_file" => Request::Read { path: path()?, start_line: args.line() },
         "search" => Request::Search {
             query: args.text("query", &["pattern", "text", "regex"])?,
@@ -197,11 +205,21 @@ mod tests {
         let read = Request::Read { path: "a.rs".into(), start_line: 12 };
         assert_eq!(parse("read_file", &json!(r#"{"path":"a.rs","start_line":"12"}"#)).unwrap(), read);
         assert_eq!(parse("Read", &json!({"file_path": "a.rs", "start_line": 12.0})).unwrap(), read);
+        assert_eq!(
+            parse("list_dir", &json!({})).unwrap(),
+            Request::Read { path: ".".into(), start_line: 1 }
+        );
         assert_eq!(parse("bash", &json!({"cmd": "ls"})).unwrap(), Request::Run { command: "ls".into() });
         assert_eq!(
             parse("read_file", &json!({"path": "a", "start_line": -4})).unwrap(),
             Request::Read { path: "a".into(), start_line: 1 }
         );
+    }
+
+    #[test]
+    fn stray_quotes_around_paths_are_removed() {
+        let want = Request::Read { path: "a b.rs".into(), start_line: 1 };
+        assert_eq!(parse("read_file", &json!({"path": "`a b.rs\""})).unwrap(), want);
     }
 
     #[test]

@@ -189,6 +189,9 @@ fn project_instructions_and_prompt_size() {
         chats[0]["messages"][0]["content"].as_str().unwrap().len() + chats[0]["tools"].to_string().len()
     };
     assert!(size < 3_900, "{size}");
+    // Small models garble long absolute paths, so they are never given one.
+    let first = w.fake.chats.lock().unwrap()[0].to_string();
+    assert!(!first.contains(w.dir.path().file_name().unwrap().to_str().unwrap()));
     fs::write(w.dir.path().join("p/CLAUDE.md"), "claude rules").unwrap();
     fs::write(w.dir.path().join("p/AGENTS.md"), format!("agent rules {}", "x".repeat(9000))).unwrap();
     w.agent().turn("x", &mut w.ui).unwrap();
