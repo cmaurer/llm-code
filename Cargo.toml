@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "An offline coding agent for the terminal, powered by local Ollama models"
 license = "MIT"
+repository = "https://github.com/cmaurer/llm-code"
 
 [lib]
 name = "llm_code"

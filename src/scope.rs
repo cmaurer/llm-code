@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 /// Turns a path from the model into a real path inside `root`.
 /// `root` must already be canonical. The file itself may not exist yet.
 pub fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
-    let outside = || format!("{path} is outside the project folder. Use a relative path such as src/main.rs, or . for the project folder itself.");
+    let outside = || {
+        format!(
+            "{path} is outside the project folder. Use a relative path such as src/main.rs, or . for the project folder itself."
+        )
+    };
     let mut existing = root.join(path.trim());
     let mut missing = Vec::new();
     let mut full = loop {

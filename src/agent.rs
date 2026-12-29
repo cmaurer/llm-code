@@ -190,8 +190,9 @@ impl Agent {
                 let same = last.as_ref().is_some_and(|l| l.function == call.function);
                 repeats = if same { repeats + 1 } else { 1 };
                 if repeats >= REPEAT_LIMIT {
-                    let question =
-                        format!("The model called {name} {REPEAT_LIMIT} times in a row with the same input. Keep going?");
+                    let question = format!(
+                        "The model called {name} {REPEAT_LIMIT} times in a row with the same input. Keep going?"
+                    );
                     if ui.ask_continue(&question) {
                         repeats = 1;
                     } else {
@@ -298,8 +299,12 @@ impl Agent {
                     }
                 },
                 Approval::No => {
-                    return ("The user declined this, so it was not done. Do not repeat it. \
-                             You can still look at files and folders with read_file and search.".into(), false);
+                    return (
+                        "The user declined this, so it was not done. Do not repeat it. \
+                             You can still look at files and folders with read_file and search."
+                            .into(),
+                        false,
+                    );
                 }
                 Approval::Stop => return ("The user declined this and stopped.".into(), true),
             }
