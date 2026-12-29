@@ -128,8 +128,9 @@ pub fn question(messages: &[Message], focus: &str, max: usize) -> Vec<Message> {
     let text = format!(
         "<conversation>\n{}\n</conversation>\n\n\
          Summarize this conversation, so that the agent can continue the work without it. Write short bullet points, \
-         at most 200 words in total: what the user wants, what was done, what was found out (with exact file names, \
-         function names, values and errors), and what is left to do. Only write what the conversation says.{focus} \
+         at most 200 words in total: what the user wants, what was done, and what was found out (with exact file \
+         names, function names, values and errors). Only write what the conversation says. Do not suggest next steps. \
+         List something as left to do only if the user asked for it and it is not done.{focus} \
          Reply with the summary only.",
         transcript(messages, max)
     );
