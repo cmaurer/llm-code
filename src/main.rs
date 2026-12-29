@@ -6,7 +6,7 @@ use std::time::Duration;
 use llm_code::agent::{Agent, End, Options, Ui};
 use llm_code::commands::{self, Commands};
 use llm_code::complete::Completion;
-use llm_code::config::{self, Config};
+use llm_code::config::{self, Config, Settings, Think};
 use llm_code::http::Address;
 use llm_code::ollama::{Client, Error};
 use llm_code::text::visible;
@@ -27,6 +27,7 @@ Options:
   -m, --model <name>     Model to use
       --url <address>    Ollama address (default http://localhost:11434)
       --context <n>      Context size in tokens (default 8192)
+      --think <on|off>   Let the model think first, or a level it knows, such as high
       --timeout <s>      Seconds before a command is stopped (default 120)
   -h, --help             Show this help
   -V, --version          Show the version
@@ -38,6 +39,7 @@ const HELP: &str = "\
 !command        run a command yourself and show the model the result
 /undo           reverse the file edits of the last request that made any
 /model [name]   switch model until you exit
+/think [on|off] let the model think first or not, until you exit
 /compact [note] shorten the conversation to a summary; the note says what matters
 /clear          start a new conversation
 /context        show how full the model's memory is
@@ -54,6 +56,7 @@ struct Args {
     url: Option<String>,
     context: Option<usize>,
     timeout: Option<u64>,
+    think: Option<Think>,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -73,6 +76,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-m" | "--model" => args.model = Some(value()?),
             "--url" => args.url = Some(value()?),
             "--context" => args.context = Some(number(value()?)? as usize),
+            "--think" => args.think = Some(Think::parse(&value()?)),
             "--timeout" => args.timeout = Some(number(value()?)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -110,7 +114,8 @@ fn run() -> Result<ExitCode, String> {
     let saved_model = config.model.is_some();
     config.model = args.model.or(config.model);
     config.ollama_url = args.url.unwrap_or(config.ollama_url);
-    config.context = args.context.unwrap_or(config.context);
+    config.chosen.context = args.context;
+    config.chosen.think = args.think;
     config.command_timeout = args.timeout.unwrap_or(config.command_timeout);
     config.check()?;
     let project = std::env::current_dir()
@@ -129,7 +134,7 @@ fn run() -> Result<ExitCode, String> {
             Terminal::interactive(args.yes, completion)?
         }
     };
-    let model = match config.model {
+    let model = match config.model.clone() {
         Some(model) => {
             check_model(&client, &model)?;
             model
@@ -142,9 +147,10 @@ fn run() -> Result<ExitCode, String> {
             model
         }
     };
+    let settings = settings_for(&client, &config, &model, &mut ui);
     let options = Options {
         model,
-        context: config.context,
+        settings,
         command_timeout: Duration::from_secs(config.command_timeout),
         project: project.clone(),
         sessions: home.join(".local/share/llm-code/sessions"),
@@ -168,11 +174,19 @@ fn run() -> Result<ExitCode, String> {
         let end = agent.turn(&task, &mut ui).map_err(|e| e.to_string())?;
         return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    chat(&mut agent, &mut ui, &project, &home, &personal, args.yes);
+    chat(&mut agent, &mut ui, &mut config, &project, &home, &personal, args.yes);
     Ok(ExitCode::SUCCESS)
 }
 
-fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, personal: &Path, yes: bool) {
+fn chat(
+    agent: &mut Agent,
+    ui: &mut Terminal,
+    config: &mut Config,
+    project: &Path,
+    home: &Path,
+    personal: &Path,
+    yes: bool,
+) {
     let folder = match project.strip_prefix(home) {
         Ok(rest) => PathBuf::from("~").join(rest),
         Err(_) => project.to_path_buf(),
@@ -239,6 +253,21 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, perso
                 }
                 show_usage(agent, ui);
             }
+            "/think" => {
+                if !rest.trim().is_empty() {
+                    let think = Think::parse(rest);
+                    let values = agent.client().show(agent.model()).map(|m| m.thinking).unwrap_or_default();
+                    if let Some(problem) = think.problem(&values) {
+                        ui.notice(&problem);
+                        continue;
+                    }
+                    // Also for other models chosen later in this chat.
+                    config.chosen.think = Some(think.clone());
+                    agent.set_think(Some(think));
+                }
+                let now = agent.think().map_or("the model's default".into(), Think::to_string);
+                ui.say(&format!("Thinking: {now}."));
+            }
             "/clear" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
@@ -252,7 +281,8 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, perso
                 match chosen {
                     Ok(model) => {
                         ui.say(&format!("Using {model}."));
-                        agent.set_model(model);
+                        let settings = settings_for(agent.client(), config, &model, ui);
+                        agent.set_model(model, settings);
                     }
                     Err(e) => ui.notice(&e),
                 }
@@ -319,6 +349,20 @@ fn check_model(client: &Client, model: &str) -> Result<(), String> {
         Err(Error::Api(e)) => Err(format!("{e}\n{}", installed(client))),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The settings for `model`. Warns about a thinking setting that Ollama would
+/// silently ignore.
+fn settings_for(client: &Client, config: &Config, model: &str, ui: &mut Terminal) -> Settings {
+    let mut settings = config.settings(model);
+    let info = client.show(model).ok();
+    settings.limit_temperature(info.as_ref().and_then(|i| i.temperature));
+    if let Some(think) = &settings.think
+        && let Some(problem) = info.and_then(|i| think.problem(&i.thinking))
+    {
+        ui.notice(&problem);
+    }
+    settings
 }
 
 fn choose_model(client: &Client, ui: &mut Terminal) -> Result<String, String> {

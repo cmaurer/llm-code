@@ -40,6 +40,7 @@ In the chat:
 - `/compact` replaces a long conversation with a short summary to free up context.
   Your requests, the edited files and the latest exchange are kept. Say what
   matters most with, for example, `/compact the parser bug`.
+- `/think off` makes the model answer without thinking first, which is faster.
 - `/model`, `/clear`, `/context`, `/help` and `/exit` do what they say.
 - Ctrl-C stops the current reply or command.
 
@@ -74,8 +75,34 @@ name files with `@`. Running shell commands with `` !`...` `` is not supported.
 
     model = "lfm3:1.7b"
     ollama_url = "http://localhost:11434"
-    context = 8192          # tokens; more uses more memory and is slower
     command_timeout = 120   # seconds
+    context = 8192          # tokens; more uses more memory and is slower
+    think = false           # true, false, or a level the model has, such as "high"
+    keep_alive = "30m"      # how long the model stays in memory; -1 for always
+
+    [options]               # how the model picks its words
+    temperature = 0.2
+
+    # Settings for one model. These win over the general ones above.
+    [models."lfm3:1.7b"]
+    context = 16384
+    think = true
+
+    [models."lfm3:1.7b".options]
+    temperature = 0.1
+
+Anything you leave out is up to the model and Ollama, so start without
+`[options]`: most models come with values chosen by their authors. The exception
+is `temperature`: small models make more mistakes when it is high, so at most 0.2
+is used unless you set it. The options
+are `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`,
+`seed` and `stop`. Setting `stop` replaces the model's own stop texts, which can
+break a model that needs them. Ollama's documentation
+[explains each one](https://docs.ollama.com/modelfile#parameter).
+
+Thinking first can improve answers but takes longer. Switch it in the chat with
+`/think on` and `/think off`, or for one run with `--think off`. Like
+`--context`, this wins over the file.
 
 The context is how much the model can keep in mind at once, including the files
 it reads. If you are told its memory is full, ask about fewer files at a time or

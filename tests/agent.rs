@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use common::*;
 use llm_code::agent::{Agent, Approval, End, Options, Ui};
+use llm_code::config::{Settings, Think};
 use llm_code::http::Address;
 use llm_code::ollama::{Client, Error};
 use llm_code::tools::Pending;
@@ -61,7 +62,7 @@ impl World {
     fn agent(&mut self) -> Agent {
         let options = Options {
             model: "tiny:1b".into(),
-            context: 8192,
+            settings: Settings::default(),
             command_timeout: Duration::from_secs(5),
             project: self.dir.path().join("p").canonicalize().unwrap(),
             sessions: self.dir.path().join("s"),
@@ -399,4 +400,16 @@ fn a_short_conversation_is_not_compacted() {
     a.turn("hello", &mut w.ui).unwrap();
     assert_eq!(a.compact("", &mut w.ui).unwrap(), None);
     assert_eq!(w.fake.chats.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_model_that_cannot_think_still_works() {
+    let error = json!({"error": "\"tiny:1b\" does not support thinking"});
+    let mut w = World::new(vec![Script::Status(400, error), text("ok")], &[]);
+    let mut a = w.agent();
+    a.set_think(Some(Think::Switch(true)));
+    assert_eq!(a.turn("x", &mut w.ui).unwrap(), End::Finished);
+    assert!(w.ui.notices.contains("cannot think"));
+    let chats = w.fake.chats.lock().unwrap();
+    assert_eq!((&chats[0]["think"], chats[1].get("think")), (&json!(true), None));
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::compact;
+use crate::config::{Settings, Think};
 use crate::context::{Meter, cleared_now, trim};
 use crate::mentions;
 use crate::message::{Message, ToolCall};
@@ -54,8 +55,8 @@ pub enum End {
 pub struct Agent {
     client: Client,
     model: String,
-    /// Context to ask Ollama for, and what it really gives.
-    context: usize,
+    settings: Settings,
+    /// The context Ollama really gives, which can be less than asked for.
     limit: usize,
     limit_known: bool,
     /// Whether this turn already mentioned that content was dropped.
@@ -76,7 +77,7 @@ pub struct Agent {
 
 pub struct Options {
     pub model: String,
-    pub context: usize,
+    pub settings: Settings,
     pub command_timeout: Duration,
     /// Canonical project folder.
     pub project: PathBuf,
@@ -90,8 +91,8 @@ impl Agent {
         let mut agent = Self {
             client,
             model: String::new(),
-            context: options.context,
-            limit: options.context,
+            settings: Settings::default(),
+            limit: 0,
             limit_known: false,
             trim_noted: false,
             toolbox: Toolbox::new(options.project.clone(), options.command_timeout, interrupt),
@@ -106,7 +107,7 @@ impl Agent {
             interrupt,
             undone: Vec::new(),
         };
-        agent.set_model(options.model);
+        agent.set_model(options.model, options.settings);
         agent
     }
 
@@ -118,12 +119,21 @@ impl Agent {
         &self.model
     }
 
-    pub fn set_model(&mut self, model: String) {
+    pub fn set_model(&mut self, model: String, settings: Settings) {
         self.model = model;
-        self.limit = self.context;
+        self.limit = settings.context;
+        self.settings = settings;
         self.limit_known = false;
         self.meter = Meter::new(self.tools.to_string().len());
         self.toolbox.fit_context(self.limit);
+    }
+
+    pub fn think(&self) -> Option<&Think> {
+        self.settings.think.as_ref()
+    }
+
+    pub fn set_think(&mut self, think: Option<Think>) {
+        self.settings.think = think;
     }
 
     /// Estimated tokens in use, and the most that fit.
@@ -314,7 +324,7 @@ impl Agent {
             model: &self.model,
             messages: &question,
             tools: &json!([]),
-            context: self.context,
+            settings: &self.settings,
             // The question takes up to a third. Thinking counts as part of the reply.
             max_reply: self.limit / 2,
         };
@@ -392,7 +402,7 @@ impl Agent {
                 model: &self.model,
                 messages: &self.messages,
                 tools: &self.tools,
-                context: self.context,
+                settings: &self.settings,
                 max_reply: self.limit - used,
             };
             let result = self.client.chat(&request, &mut |piece| match piece {
@@ -402,6 +412,10 @@ impl Agent {
             ui.end_text();
             match result {
                 Ok(reply) => break reply,
+                Err((Error::Api(e), _)) if self.settings.think.is_some() && e.contains("does not support thinking") => {
+                    self.settings.think = None;
+                    ui.notice("This model cannot think first, so that setting is ignored.");
+                }
                 // Ollama rejects some malformed tool calls itself. Another try often works.
                 Err((Error::Api(e), _)) if retries > 0 && e.to_lowercase().contains("tool call") => {
                     retries -= 1;
@@ -424,12 +438,12 @@ impl Agent {
             && let Ok(actual) = self.client.context_length(&self.model)
         {
             self.limit_known = true;
-            self.limit = actual.unwrap_or(self.context).min(self.context);
-            if self.limit < self.context {
+            self.limit = actual.unwrap_or(self.settings.context).min(self.settings.context);
+            if self.limit < self.settings.context {
                 ui.notice(&format!(
                     "Ollama is running this model with a context of {} instead of {}. If it was already loaded, \
                      run `ollama stop {}` and start again.",
-                    self.limit, self.context, self.model
+                    self.limit, self.settings.context, self.model
                 ));
             }
             self.toolbox.fit_context(self.limit);

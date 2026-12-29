@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
+use llm_code::config::Settings;
 use llm_code::http::Address;
 use llm_code::message::Message;
 use llm_code::ollama::{ChatRequest, Client, Error, Piece, Reply};
@@ -18,7 +19,7 @@ fn chat(url: &str, stop: &'static AtomicBool) -> (Result<Reply, (Error, String)>
         model: "tiny:1b",
         messages: &[Message::user("hi")],
         tools: &json!([]),
-        context: 4096,
+        settings: &Settings { context: 4096, ..Default::default() },
         max_reply: 100,
     };
     let reply = client.chat(&request, &mut |p| {
