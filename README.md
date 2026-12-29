@@ -10,7 +10,7 @@ You need Rust, Ollama and at least one model that supports tools. Get these
 while online:
 
     ollama pull lfm3:1.7b
-    cargo install --path .
+    cargo install llm-code
 
 After that, nothing needs a connection.
 
@@ -80,7 +80,7 @@ from commit messages on `main`, which use
 | `docs:`, `ci:`, `test:`, `chore:` | no release | no release |
 
 A release pull request collects the changes and updates the changelog. Merging
-it publishes the release and its binaries.
+it publishes the release, its binaries and the crate on crates.io.
 
 ## License
 
