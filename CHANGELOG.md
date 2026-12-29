@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/cmaurer/llm-code/compare/v0.2.0...v0.3.0) (2026-12-29)
+
+
+### Features
+
+* use less of the model's context ([#10](https://github.com/cmaurer/llm-code/issues/10)) ([fb50401](https://github.com/cmaurer/llm-code/commit/fb504011d9a57cfc2dba3f10e97927bf9c00597b2801645b10b424132f3b8b9f))
+
+
+### Bug Fixes
+
+* keep the conversation when memory fills up, and warn only when it matters ([#7](https://github.com/cmaurer/llm-code/issues/7)) ([fb75312](https://github.com/cmaurer/llm-code/commit/fb7531214097a9fb09ef340740a803b6a2c1e2015cbb408a02db88ffeb404618))
+
 ## [0.2.0](https://github.com/cmaurer/llm-code/compare/v0.1.0...v0.2.0) (2026-12-29)
 
 
