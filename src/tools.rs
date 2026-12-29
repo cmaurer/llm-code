@@ -14,8 +14,9 @@ use regex::{Regex, RegexBuilder};
 use similar::TextDiff;
 
 use crate::command::{self, End};
+use crate::condense::condense;
 use crate::request::Request;
-use crate::text::{clean, clip};
+use crate::text::{HeadTail, clean, clip};
 use crate::{edit, scope};
 
 const MAX_FILE: u64 = 10 * 1024 * 1024;
@@ -63,7 +64,7 @@ impl Toolbox {
 
     pub fn prepare(&mut self, request: Request) -> Result<Prepared, String> {
         match request {
-            Request::Read { path, start_line } => self.read(&path, start_line),
+            Request::Read { path, start_line, limit } => self.read(&path, start_line, limit),
             Request::Search { query, path } => self.search(&query, &path),
             Request::Edit { path, old_text, new_text } => {
                 let full = scope::resolve(&self.root, &path)?;
@@ -115,7 +116,8 @@ impl Toolbox {
                 Ok((format!("{verb} {shown}"), format!("{verb} {shown}.")))
             }
             Pending::Run { command } => {
-                let out = command::run(&command, &self.root, self.timeout, self.cap, self.interrupt)
+                // Capture more than is passed on, as routine lines are left out first.
+                let out = command::run(&command, &self.root, self.timeout, self.cap * 8, self.interrupt)
                     .map_err(|e| format!("Could not start the command: {e}"))?;
                 let end = match out.end {
                     End::Exit(0) => "Command succeeded (exit code 0).".to_string(),
@@ -128,12 +130,14 @@ impl Toolbox {
                 };
                 let text = out.output.trim_end();
                 let text = if text.is_empty() { "(no output)" } else { text };
-                Ok((format!("{text}\n{end}"), format!("{end}\n{text}")))
+                let mut short = HeadTail::new(self.cap);
+                short.push(condense(text).as_bytes());
+                Ok((format!("{text}\n{end}"), format!("{end}\n{}", short.finish())))
             }
         }
     }
 
-    fn read(&mut self, path: &str, start_line: usize) -> Result<Prepared, String> {
+    fn read(&mut self, path: &str, start_line: usize, limit: Option<usize>) -> Result<Prepared, String> {
         let full = scope::resolve(&self.root, path)?;
         let shown = scope::relative(&self.root, &full);
         if full.is_dir() {
@@ -151,7 +155,7 @@ impl Toolbox {
         }
         let mut out = String::new();
         let mut last = start_line;
-        for (i, line) in lines.iter().enumerate().skip(start_line - 1) {
+        for (i, line) in lines.iter().enumerate().skip(start_line - 1).take(limit.unwrap_or(total)) {
             let line = format!("{}\t{}\n", i + 1, clip(line, 1_000));
             if !out.is_empty() && out.len() + line.len() > self.cap {
                 break;
@@ -363,7 +367,7 @@ mod tests {
         (dir, Toolbox::new(root, Duration::from_secs(5), &NEVER))
     }
     fn read(t: &mut Toolbox, path: &str, start_line: usize) -> Result<String, String> {
-        match t.prepare(Request::Read { path: path.into(), start_line })? {
+        match t.prepare(Request::Read { path: path.into(), start_line, limit: None })? {
             Prepared::Done { result, .. } => Ok(result),
             other => panic!("{other:?}"),
         }
@@ -392,6 +396,9 @@ mod tests {
         assert!(first.starts_with("1\tline 1\n") && first.len() < 6_200);
         let next: usize = first.rsplit_once("start_line=").unwrap().1.trim_end_matches(')').parse().unwrap();
         assert!(read(&mut t, "a.txt", next).unwrap().starts_with(&format!("{next}\tline {next}\n")));
+        let part = Request::Read { path: "a.txt".into(), start_line: 5, limit: Some(2) };
+        let Ok(Prepared::Done { result, .. }) = t.prepare(part) else { panic!() };
+        assert_eq!(result, "5\tline 5\n6\tline 6\n(lines 5-6 of 1000; for more use start_line=7)");
         assert!(read(&mut t, "a.txt", 2000).unwrap_err().contains("1000 lines"));
         assert!(read(&mut t, "empty", 1).unwrap().contains("empty"));
         assert!(read(&mut t, "bin", 1).is_err());

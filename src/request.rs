@@ -6,7 +6,7 @@ use crate::message::ToolCall;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    Read { path: String, start_line: usize },
+    Read { path: String, start_line: usize, limit: Option<usize> },
     Search { query: String, path: String },
     Edit { path: String, old_text: String, new_text: String },
     Write { path: String, content: String },
@@ -24,7 +24,8 @@ pub fn definitions() -> Value {
             "read_file",
             "Read a file, or list a folder (the project folder is .).",
             json!({"path": text("Path relative to the project"),
-                "start_line": {"type": "integer", "description": "First line to read (default 1)"}}),
+                "start_line": {"type": "integer", "description": "First line to read (default 1)"},
+                "limit": {"type": "integer", "description": "How many lines to read (default: all)"}}),
             json!(["path"])
         ),
         tool(
@@ -90,9 +91,13 @@ pub fn parse(name: &str, arguments: &Value) -> Result<Request, String> {
     Ok(match tool {
         // A listing call without a path means the project folder.
         "read_file" if name.to_lowercase().starts_with('l') => {
-            Request::Read { path: path().unwrap_or_else(|_| ".".into()), start_line: 1 }
+            Request::Read { path: path().unwrap_or_else(|_| ".".into()), start_line: 1, limit: None }
         }
-        "read_file" => Request::Read { path: path()?, start_line: args.line() },
+        "read_file" => Request::Read {
+            path: path()?,
+            start_line: args.number(&["start_line", "offset", "line"]).unwrap_or(1),
+            limit: args.limit(),
+        },
         "search" => Request::Search {
             query: args.text("query", &["pattern", "text", "regex"])?,
             path: path().ok().filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into()),
@@ -128,18 +133,25 @@ impl Args<'_> {
         }
     }
 
-    fn line(&self) -> usize {
-        let n = match ["start_line", "offset", "line"].iter().find_map(|k| self.map.get(*k)) {
-            Some(Value::String(s)) => s.trim().parse().ok(),
-            Some(v) => v.as_f64(),
-            None => None,
+    /// A line number or count. Models sometimes send these as text.
+    fn number(&self, names: &[&str]) -> Option<usize> {
+        let n = match names.iter().find_map(|k| self.map.get(*k))? {
+            Value::String(s) => s.trim().parse().ok()?,
+            v => v.as_f64()?,
         };
-        n.map_or(1, |n| (n as usize).max(1))
+        Some((n as usize).max(1))
+    }
+
+    fn limit(&self) -> Option<usize> {
+        self.number(&["limit", "max_lines", "num_lines"]).or_else(|| {
+            let start = self.number(&["start_line", "offset", "line"]).unwrap_or(1);
+            self.number(&["end_line"])?.checked_sub(start).map(|n| n + 1)
+        })
     }
 
     fn usage(&self) -> String {
         let expected = match self.tool {
-            "read_file" => "path (text) and optionally start_line (number)",
+            "read_file" => "path (text) and optionally start_line and limit (numbers)",
             "search" => "query (text) and optionally path (text)",
             "edit_file" => "path (text), old_text (text) and new_text (text)",
             "write_file" => "path (text) and content (text)",
@@ -195,26 +207,31 @@ mod tests {
             }
             assert!(parse(f["name"].as_str().unwrap(), &args.into()).is_ok());
         }
-        assert!(defs.to_string().len() < 2_700, "{}", defs.to_string().len());
+        assert!(defs.to_string().len() < 2_800, "{}", defs.to_string().len());
     }
 
     #[test]
     fn repairs_common_mistakes() {
-        let read = Request::Read { path: "a.rs".into(), start_line: 12 };
+        let read = Request::Read { path: "a.rs".into(), start_line: 12, limit: None };
         assert_eq!(parse("read_file", &json!(r#"{"path":"a.rs","start_line":"12"}"#)).unwrap(), read);
         assert_eq!(parse("Read", &json!({"file_path": "a.rs", "start_line": 12.0})).unwrap(), read);
-        assert_eq!(parse("list_dir", &json!({})).unwrap(), Request::Read { path: ".".into(), start_line: 1 });
+        assert_eq!(
+            parse("list_dir", &json!({})).unwrap(),
+            Request::Read { path: ".".into(), start_line: 1, limit: None }
+        );
         assert_eq!(parse("bash", &json!({"cmd": "ls"})).unwrap(), Request::Run { command: "ls".into() });
-        assert_eq!(parse("read_file", &json!({"path": "a.rs", "offset": "12", "limit": "15"})).unwrap(), read);
+        let part = Request::Read { path: "a.rs".into(), start_line: 12, limit: Some(15) };
+        assert_eq!(parse("read_file", &json!({"path": "a.rs", "offset": "12", "limit": "15"})).unwrap(), part);
+        assert_eq!(parse("read_file", &json!({"path": "a.rs", "start_line": 12, "end_line": 26})).unwrap(), part);
         assert_eq!(
             parse("read_file", &json!({"path": "a", "start_line": -4})).unwrap(),
-            Request::Read { path: "a".into(), start_line: 1 }
+            Request::Read { path: "a".into(), start_line: 1, limit: None }
         );
     }
 
     #[test]
     fn stray_quotes_around_paths_are_removed() {
-        let want = Request::Read { path: "a b.rs".into(), start_line: 1 };
+        let want = Request::Read { path: "a b.rs".into(), start_line: 1, limit: None };
         assert_eq!(parse("read_file", &json!({"path": "`a b.rs\""})).unwrap(), want);
     }
 

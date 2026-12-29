@@ -2,7 +2,8 @@
 //!
 //!     cargo test --test live -- --ignored --nocapture
 //!
-//! LIVE_MODELS="a b" picks models, LIVE_RUNS=3 repeats, LIVE_TASK=rename picks one task.
+//! LIVE_MODELS="a b" picks models, LIVE_RUNS=3 repeats, LIVE_TASK=rename picks one task,
+//! LIVE_BIN=/path/to/llm-code tests another build, for comparison.
 
 use std::fs;
 use std::path::Path;
@@ -79,16 +80,17 @@ fn attempt(model: &str, task: &Task) -> (bool, Duration, String) {
     // Every command is approved here, so keep the model away from real files.
     let base = home.path().canonicalize().unwrap();
     fs::create_dir(base.join("tmp")).unwrap();
+    let binary = std::env::var("LIVE_BIN").unwrap_or(env!("CARGO_BIN_EXE_llm-code").into());
     let mut command = if cfg!(target_os = "macos") {
         let rules = format!(
             "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath {base:?}) (subpath \"/dev\"))\
              (deny network-outbound)(allow network-outbound (remote ip \"localhost:11434\"))"
         );
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", &rules, env!("CARGO_BIN_EXE_llm-code")]);
+        c.args(["-p", &rules, &binary]);
         c
     } else {
-        Command::new(env!("CARGO_BIN_EXE_llm-code"))
+        Command::new(&binary)
     };
     let mut child = command
         .env("TMPDIR", base.join("tmp"))
