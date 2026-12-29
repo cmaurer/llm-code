@@ -129,7 +129,7 @@ impl Args<'_> {
     }
 
     fn line(&self) -> usize {
-        let n = match self.map.get("start_line") {
+        let n = match ["start_line", "offset", "line"].iter().find_map(|k| self.map.get(*k)) {
             Some(Value::String(s)) => s.trim().parse().ok(),
             Some(v) => v.as_f64(),
             None => None,
@@ -205,6 +205,7 @@ mod tests {
         assert_eq!(parse("Read", &json!({"file_path": "a.rs", "start_line": 12.0})).unwrap(), read);
         assert_eq!(parse("list_dir", &json!({})).unwrap(), Request::Read { path: ".".into(), start_line: 1 });
         assert_eq!(parse("bash", &json!({"cmd": "ls"})).unwrap(), Request::Run { command: "ls".into() });
+        assert_eq!(parse("read_file", &json!({"path": "a.rs", "offset": "12", "limit": "15"})).unwrap(), read);
         assert_eq!(
             parse("read_file", &json!({"path": "a", "start_line": -4})).unwrap(),
             Request::Read { path: "a".into(), start_line: 1 }

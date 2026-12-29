@@ -168,16 +168,16 @@ fn a_lost_connection_keeps_the_conversation() {
 #[test]
 fn long_conversations_stay_within_the_limit() {
     let big = "word ".repeat(1400);
-    let mut w = World::new((0..8).map(|_| read()).chain([text("ok")]).collect(), &[]);
+    let mut w = World::new((0..15).map(|_| text("ok")).collect(), &[]);
     fs::write(w.dir.path().join("p/a.txt"), &big).unwrap();
     w.ui.go_on = true;
     let mut a = w.agent();
-    for _ in 0..6 {
+    for _ in 0..15 {
         let _ = a.turn(&big[..2000], &mut w.ui);
         let (used, limit) = a.usage();
         assert!(used < limit, "{used} of {limit}");
     }
-    assert!(w.ui.notices.contains("memory is full"));
+    assert!(w.ui.notices.contains("no longer fits"));
 }
 
 #[test]
@@ -198,12 +198,29 @@ fn results_are_not_discarded_before_the_model_sees_them() {
 }
 
 #[test]
+fn old_tool_output_is_cleared_quietly_and_the_conversation_kept() {
+    let review = format!("My observations: 1. alpha 2. beta. {}", "detail ".repeat(400));
+    let script = vec![read(), text(&review), read(), text("two"), read(), text("three"), read(), text("four")];
+    let mut w = World::new(script, &[]);
+    fs::write(w.dir.path().join("p/a.txt"), format!("{}\n", "word ".repeat(150)).repeat(20)).unwrap();
+    let mut a = w.agent();
+    for request in ["review it", "b", "c", "do 2 from the observations"] {
+        a.turn(request, &mut w.ui).unwrap();
+    }
+    let chats = w.fake.chats.lock().unwrap();
+    let last = chats.last().unwrap()["messages"].to_string();
+    assert!(last.contains("removed to save space"), "nothing was trimmed");
+    assert!(last.contains("My observations"), "the conversation was lost");
+    assert!(!w.ui.notices.contains("memory"), "{}", w.ui.notices);
+}
+
+#[test]
 fn trimming_makes_room_and_is_mentioned_once() {
     let script = (1..=12).map(|i| call("read_file", json!({"path": "a.txt", "start_line": i}))).chain([text("ok")]);
     let mut w = World::new(script.collect(), &[]);
     fs::write(w.dir.path().join("p/a.txt"), format!("{}\n", "word ".repeat(150)).repeat(20)).unwrap();
     w.agent().turn("x", &mut w.ui).unwrap();
-    assert_eq!(w.ui.notices.matches("memory is full").count(), 1, "{}", w.ui.notices);
+    assert_eq!(w.ui.notices.matches("the model's memory").count(), 1, "{}", w.ui.notices);
     assert_eq!(w.ui.notices.matches("ollama stop tiny:1b").count(), 1, "{}", w.ui.notices);
     // Trimming rewrites what was already sent, so most steps must not do it.
     let chats = w.fake.chats.lock().unwrap();

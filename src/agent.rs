@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::context::{Meter, trim};
+use crate::context::{Meter, cleared_now, trim};
 use crate::message::{Message, ToolCall};
 use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
 use crate::request;
@@ -227,13 +227,28 @@ impl Agent {
 
     /// One model reply. `None` if the user stopped it or it cannot fit.
     fn ask(&mut self, ui: &mut dyn Ui) -> Result<Option<Reply>, Error> {
+        let cleared = cleared_now(&self.messages);
         let trimmed = trim(&mut self.messages, &self.meter, self.limit * 3 / 4, self.limit / 2);
-        if trimmed.any() && !std::mem::replace(&mut self.trim_noted, true) {
-            ui.notice(&format!(
-                "The model's memory is full ({}K tokens), so it is forgetting the oldest content as it goes. \
-                 For better results ask about fewer files at a time, or raise --context.",
-                self.limit / 1000
-            ));
+        // Clearing output from earlier requests is routine. Say so only when it
+        // can affect the answer.
+        let size = self.limit / 1000;
+        let problem = if trimmed.dropped > 0 {
+            Some(format!(
+                "This conversation no longer fits in the model's memory ({size}K tokens), so the oldest part was \
+                 dropped. Use /clear to start fresh, or raise --context."
+            ))
+        } else if cleared_now(&self.messages) > cleared {
+            Some(format!(
+                "This request needs more than the model's memory ({size}K tokens), so it is forgetting what it read \
+                 first. For better results ask about fewer files at a time, or raise --context."
+            ))
+        } else {
+            None
+        };
+        if let Some(problem) = problem
+            && !std::mem::replace(&mut self.trim_noted, true)
+        {
+            ui.notice(&problem);
         }
         let used = self.meter.estimate(&self.messages);
         if used + 256 > self.limit {

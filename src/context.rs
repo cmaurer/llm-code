@@ -37,6 +37,14 @@ fn size(m: &Message) -> usize {
     m.content.len() + calls + 16
 }
 
+const CLEARED: &str = "[old output removed to save space; call the tool again if you need it]";
+
+/// How many tool results of the current request have been cleared.
+pub fn cleared_now(messages: &[Message]) -> usize {
+    let request = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    messages[request..].iter().filter(|m| m.role == "tool" && m.content == CLEARED).count()
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Trimmed {
     pub stubbed: usize,
@@ -69,9 +77,10 @@ pub fn trim(messages: &mut Vec<Message>, meter: &Meter, limit: usize, target: us
         }
         done.stubbed += stub(&mut messages[m]);
     }
-    // Drop from the oldest end, always whole groups: a tool result must not
-    // outlive the call that produced it.
-    while over(messages) {
+    // What was said matters more than old tool output, so it goes only when there
+    // is no other way to fit. Always whole groups, oldest first: a tool result
+    // must not outlive the call that produced it.
+    while meter.estimate(messages) > limit {
         let current = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
         let start = if current > 1 { 1 } else { current + 1 };
         let boundary = if current > 1 { "user" } else { "assistant" };
@@ -95,7 +104,7 @@ fn stub(m: &mut Message) -> usize {
     if m.role != "tool" || m.content.len() <= 120 {
         return 0;
     }
-    m.content = "[old output removed to save space; call the tool again if you need it]".into();
+    m.content = CLEARED.into();
     1
 }
 
