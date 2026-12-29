@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/cmaurer/llm-code/compare/v0.3.0...v0.4.0) (2026-12-29)
+
+
+### Features
+
+* add /undo, file mentions with Tab completion, and running your own commands with ! ([f1a68ed](https://github.com/cmaurer/llm-code/commit/f1a68edbb75e4fc81cc6361df3ebc261ed20e359c9bce60737ea4588b2d64d83))
+* add custom commands ([#12](https://github.com/cmaurer/llm-code/issues/12)) ([eb869a6](https://github.com/cmaurer/llm-code/commit/eb869a6dfde7c2c5ccbcc110813a0de4f057b7cd5c736c6a2d73e7c099502a78))
+
 ## [0.3.0](https://github.com/cmaurer/llm-code/compare/v0.2.0...v0.3.0) (2026-12-29)
 
 
