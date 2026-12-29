@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/cmaurer/llm-code/compare/v0.1.0...v0.2.0) (2026-12-29)
+
+
+### Features
+
+* publish to crates.io ([#5](https://github.com/cmaurer/llm-code/issues/5)) ([60cfbc4](https://github.com/cmaurer/llm-code/commit/60cfbc42da871f5074a29f0c6ce6a5480595d739cd2fe2d1902bb468df5e75de))
+
 ## 0.1.0 (2026-12-29)
 
 
