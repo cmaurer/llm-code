@@ -35,6 +35,9 @@ jobs:
 
   publish:
     needs: [release-please, build]
+    # Publish what was built even if one platform failed. Re-running the failed
+    # jobs adds the rest.
+    if: ${{ !cancelled() && needs.release-please.outputs.created == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

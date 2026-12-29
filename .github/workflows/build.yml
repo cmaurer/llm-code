@@ -1,46 +1,55 @@
 name: Build binaries
 
-# Called by the release workflow. Also runs on pull requests that could break it.
+# Called by the release workflow. Also runs on pull requests that could break it,
+# but only for Linux there: macOS runners can take very long to become available.
 on:
   workflow_call:
   pull_request:
-    paths: [Cargo.toml, Cargo.lock, .github/workflows/build.yml]
+    paths: [Cargo.toml, Cargo.lock, .github/workflows/build.yml, .github/package.sh]
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  linux:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - run: cargo build --release --locked --target "$TARGET"
-      - name: Check that it starts
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: ./target/"$TARGET"/release/llm-code --version
-      - name: Package
-        run: |
-          name="llm-code-$TARGET"
-          mkdir "$name"
-          cp "target/$TARGET/release/llm-code" README.md LICENSE "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and package
+        run: .github/package.sh $TARGETS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: llm-code-${{ matrix.target }}
+          name: linux-${{ runner.arch }}
+          path: llm-code-*.tar.gz*
+          if-no-files-found: error
+
+  macos:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and package
+        run: .github/package.sh $TARGETS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ runner.arch }}
           path: llm-code-*.tar.gz*
           if-no-files-found: error
