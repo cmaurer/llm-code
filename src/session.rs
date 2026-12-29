@@ -29,6 +29,12 @@ impl Session {
         self.line(&serde_json::to_value(message)?)
     }
 
+    /// Records that `messages` replace everything before. One line, so that a
+    /// crash leaves either the old conversation or the new one.
+    pub fn compacted(&mut self, messages: &[Message]) -> io::Result<()> {
+        self.line(&json!({"compacted": messages}))
+    }
+
     fn line(&mut self, value: &Value) -> io::Result<()> {
         self.file.write_all(format!("{value}\n").as_bytes())
     }
@@ -50,7 +56,14 @@ impl Session {
                 continue;
             }
             // A line cut short by a crash is skipped.
-            let messages = lines.filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let mut messages = Vec::new();
+            for value in lines.filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+                if let Some(kept) = value.get("compacted") {
+                    messages = serde_json::from_value(kept.clone()).unwrap_or_default();
+                } else {
+                    messages.extend(serde_json::from_value::<Message>(value).ok());
+                }
+            }
             let mut session = Self { file: OpenOptions::new().append(true).open(path)? };
             if !text.ends_with('\n') {
                 session.file.write_all(b"\n")?;

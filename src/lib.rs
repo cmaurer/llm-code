@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod command;
 pub mod commands;
+pub mod compact;
 pub mod complete;
 pub mod condense;
 pub mod config;

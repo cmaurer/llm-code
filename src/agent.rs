@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::compact;
 use crate::context::{Meter, cleared_now, trim};
 use crate::mentions;
 use crate::message::{Message, ToolCall};
@@ -292,10 +293,55 @@ impl Agent {
     /// next message. Returns the output to show.
     pub fn shell(&mut self, command: &str, ui: &mut dyn Ui) -> Result<String, String> {
         let (shown, result) = self.toolbox.commit(Pending::Run { command: command.into() })?;
-        self.push(Message::user("I ran a command myself. This is its result."), ui);
+        self.push(Message::user(compact::OWN_COMMAND), ui);
         self.push(Message::assistant("", vec![ToolCall::new("run_command", json!({"command": command}))]), ui);
         self.push(Message::tool("run_command", result), ui);
         Ok(shown)
+    }
+
+    /// Replaces the conversation with a summary the model writes, keeping the
+    /// latest exchange. Changes nothing unless that worked. Returns the
+    /// estimated tokens before and after, or None if there was no gain.
+    pub fn compact(&mut self, focus: &str, ui: &mut dyn Ui) -> Result<Option<(usize, usize)>, Error> {
+        let before = self.meter.estimate(&self.messages);
+        // Not worth the wait, and a summary could be longer than the original.
+        if before - self.meter.estimate(&self.messages[..1]) < 500 {
+            return Ok(None);
+        }
+        let question = compact::question(&self.messages[1..], focus, self.limit);
+        ui.waiting();
+        let request = ChatRequest {
+            model: &self.model,
+            messages: &question,
+            tools: &json!([]),
+            context: self.context,
+            // The question takes up to a third. Thinking counts as part of the reply.
+            max_reply: self.limit / 2,
+        };
+        let result = self.client.chat(&request, &mut |piece| match piece {
+            Piece::Thinking => ui.thinking(),
+            Piece::Text(t) => ui.text(t),
+        });
+        ui.end_text();
+        let reply = result.map_err(|(e, _)| e)?;
+        if reply.cut_off || reply.content.trim().is_empty() {
+            return Err(Error::Api("The model did not write a usable summary.".into()));
+        }
+        let mut messages = vec![self.messages[0].clone()];
+        messages.extend(compact::replacement(&self.messages[1..], &reply.content));
+        let after = self.meter.estimate(&messages);
+        if after >= before {
+            return Ok(None);
+        }
+        if let Some(session) = &mut self.session
+            && let Err(e) = session.compacted(&messages[1..])
+        {
+            ui.notice(&format!("Could not save the shorter conversation: {e}"));
+        }
+        self.messages = messages;
+        // The model no longer has the files it read.
+        self.toolbox.forget();
+        Ok(Some((before, after)))
     }
 
     /// Clears results that newer ones replace, if that frees at least `tokens`.
@@ -319,7 +365,7 @@ impl Agent {
         let problem = if trimmed.dropped > 0 {
             Some(format!(
                 "This conversation no longer fits in the model's memory ({size}K tokens), so the oldest part was \
-                 dropped. Use /clear to start fresh, or raise --context."
+                 dropped. Use /compact to shorten the rest, /clear to start fresh, or raise --context."
             ))
         } else if cleared_now(&self.messages) > cleared {
             Some(format!(

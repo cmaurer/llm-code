@@ -342,3 +342,61 @@ fn the_users_own_commands_are_shared_with_the_model() {
     let sent = w.fake.chats.lock().unwrap()[0]["messages"].to_string();
     assert!(sent.contains("echo hello; exit 3") && sent.contains("Command failed (exit code 3)."), "{sent}");
 }
+
+fn long_chat(ending: Vec<Script>) -> (World, Agent) {
+    let answer: &'static str = Box::leak("Long answer. ".repeat(300).into_boxed_str());
+    let mut script = vec![edit("two", "2"), text(answer), text("Latest answer.")];
+    script.extend(ending);
+    let mut w = World::new(script, &[Approval::Yes, Approval::Yes]);
+    let mut a = w.agent();
+    a.turn("first request", &mut w.ui).unwrap();
+    a.turn("second request", &mut w.ui).unwrap();
+    (w, a)
+}
+
+#[test]
+fn compact_shortens_the_conversation_and_survives_a_restart() {
+    let (mut w, mut a) = long_chat(vec![text("- THE SUMMARY"), text("ok"), text("ok")]);
+    let (before, after) = a.compact("the edit", &mut w.ui).unwrap().unwrap();
+    assert!(after < before / 2 && a.usage().0 == after, "{before} {after}");
+    let asked = w.fake.chats.lock().unwrap()[3].clone();
+    assert_eq!(asked["tools"], json!([]));
+    assert!(asked["messages"][1]["content"].as_str().unwrap().contains("the edit"));
+
+    a.turn("third request", &mut w.ui).unwrap();
+    let sent = w.fake.chats.lock().unwrap()[4]["messages"].clone();
+    let all = sent.to_string();
+    for part in ["THE SUMMARY", "first request", "a.txt", "second request", "Latest answer.", "third request"] {
+        assert!(all.contains(part), "{part} not in {all}");
+    }
+    assert!(!all.contains("Long answer."));
+    a.undo().unwrap(); // still possible
+    assert_eq!(w.file(), "one\ntwo\n");
+
+    let mut b = w.agent();
+    assert_eq!(b.resume().unwrap(), 6);
+    b.turn("fourth request", &mut w.ui).unwrap();
+    let resumed = w.fake.chats.lock().unwrap()[5]["messages"].clone();
+    assert_eq!(resumed[1], sent[1]);
+}
+
+#[test]
+fn a_failed_compact_changes_nothing() {
+    let (mut w, mut a) = long_chat(vec![text(" "), Script::Drop("- part"), text("ok")]);
+    let before = a.usage();
+    assert!(a.compact("", &mut w.ui).is_err());
+    assert!(a.compact("", &mut w.ui).is_err());
+    assert_eq!(a.usage(), before);
+    a.turn("next", &mut w.ui).unwrap();
+    assert!(w.fake.chats.lock().unwrap()[5]["messages"].to_string().contains("Long answer."));
+}
+
+#[test]
+fn a_short_conversation_is_not_compacted() {
+    let mut w = World::new(vec![text("hi")], &[]);
+    let mut a = w.agent();
+    assert_eq!(a.compact("", &mut w.ui).unwrap(), None);
+    a.turn("hello", &mut w.ui).unwrap();
+    assert_eq!(a.compact("", &mut w.ui).unwrap(), None);
+    assert_eq!(w.fake.chats.lock().unwrap().len(), 1);
+}
