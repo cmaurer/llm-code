@@ -22,7 +22,8 @@ struct Task {
 
 fn cargo_test(dir: &Path, test: &str) -> bool {
     fs::write(dir.join("tests/shop.rs"), test).unwrap();
-    let out = Command::new("cargo").args(["test", "--offline", "-q"]).current_dir(dir).output().unwrap();
+    let mut cargo = Command::new("cargo");
+    let out = cargo.args(["test", "--offline", "-q"]).current_dir(dir).env_remove("CARGO_TARGET_DIR").output().unwrap();
     out.status.success()
 }
 
@@ -94,6 +95,8 @@ fn attempt(model: &str, task: &Task) -> (bool, Duration, String) {
     };
     let mut child = command
         .env("TMPDIR", base.join("tmp"))
+        // The sandbox forbids writing there, so the model could not run cargo.
+        .env_remove("CARGO_TARGET_DIR")
         .args(["--yes", "--timeout", "30", "-m", model, "-p", task.prompt])
         .env("HOME", home.path())
         .current_dir(&dir)
