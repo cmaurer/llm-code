@@ -61,15 +61,13 @@ pub fn trim(messages: &mut Vec<Message>, meter: &Meter, limit: usize, target: us
     }
     let over = |m: &[Message]| meter.estimate(m) > target;
 
-    for i in 1..messages.len().saturating_sub(1) {
+    // Results after the last reply have not been read by the model yet.
+    let unseen = messages.iter().rposition(|m| m.role == "assistant").unwrap_or(1);
+    for m in 1..unseen {
         if !over(messages) {
             return done;
         }
-        let m = &mut messages[i];
-        if m.role == "tool" && m.content.len() > 120 {
-            m.content = "[old output removed to save space; call the tool again if you need it]".into();
-            done.stubbed += 1;
-        }
+        done.stubbed += stub(&mut messages[m]);
     }
     // Drop from the oldest end, always whole groups: a tool result must not
     // outlive the call that produced it.
@@ -82,7 +80,23 @@ pub fn trim(messages: &mut Vec<Message>, meter: &Meter, limit: usize, target: us
         messages.drain(start..end);
         done.dropped += end - start;
     }
+    // Only when nothing else is left, and only as far as needed to fit.
+    for i in 1..messages.len().saturating_sub(1) {
+        if meter.estimate(messages) <= limit {
+            break;
+        }
+        done.stubbed += stub(&mut messages[i]);
+    }
     done
+}
+
+/// Shortens a tool result. Returns how many were shortened.
+fn stub(m: &mut Message) -> usize {
+    if m.role != "tool" || m.content.len() <= 120 {
+        return 0;
+    }
+    m.content = "[old output removed to save space; call the tool again if you need it]".into();
+    1
 }
 
 #[cfg(test)]

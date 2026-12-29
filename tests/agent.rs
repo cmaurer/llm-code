@@ -181,6 +181,23 @@ fn long_conversations_stay_within_the_limit() {
 }
 
 #[test]
+fn results_are_not_discarded_before_the_model_sees_them() {
+    let many: Vec<_> = (1..=10).map(|i| ("read_file", json!({"path": "a.txt", "start_line": i}))).collect();
+    let mut w = World::new(vec![text("hi"), calls(&many), text("ok")], &[]);
+    fs::write(w.dir.path().join("p/a.txt"), format!("{}\n", "word ".repeat(150)).repeat(20)).unwrap();
+    let mut a = w.agent();
+    a.turn("first", &mut w.ui).unwrap();
+    a.turn("x", &mut w.ui).unwrap();
+    let chats = w.fake.chats.lock().unwrap();
+    let messages = chats[2]["messages"].as_array().unwrap();
+    let results: Vec<_> =
+        messages.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert_eq!(results.len(), 10);
+    assert!(results[0].contains("word") && results[9].contains("Not done yet"), "{results:?}");
+    assert!(!results.iter().any(|r| r.contains("removed to save space")));
+}
+
+#[test]
 fn trimming_makes_room_and_is_mentioned_once() {
     let script = (1..=12).map(|i| call("read_file", json!({"path": "a.txt", "start_line": i}))).chain([text("ok")]);
     let mut w = World::new(script.collect(), &[]);

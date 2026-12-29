@@ -185,8 +185,16 @@ impl Agent {
             }
 
             let mut stopped = false;
+            let before = self.meter.estimate(&self.messages);
             for call in calls {
                 let name = call.function.name.clone();
+                // Leave room for the model to read these results before asking for more.
+                if !stopped && self.meter.estimate(&self.messages) - before > self.limit / 5 {
+                    let later = "Not done yet: too much at once. First write down what you learned from the results \
+                                 above, then call this again.";
+                    self.push(Message::tool(&name, later), ui);
+                    continue;
+                }
                 if stopped {
                     self.push(Message::tool(&name, "Not run: the user stopped."), ui);
                     continue;
