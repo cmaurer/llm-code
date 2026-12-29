@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use llm_code::agent::{Agent, End, Options, Ui};
+use llm_code::commands::{self, Commands};
 use llm_code::config::{self, Config};
 use llm_code::http::Address;
 use llm_code::ollama::{Client, Error};
+use llm_code::text::visible;
 use llm_code::ui::{Input, Terminal};
 
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -131,6 +133,7 @@ fn run() -> Result<ExitCode, String> {
             model
         }
     };
+    let personal = home.join(".config/llm-code/commands");
     let options = Options {
         model,
         context: config.context,
@@ -150,14 +153,18 @@ fn run() -> Result<ExitCode, String> {
         if task.trim().is_empty() {
             return Err("The task is empty.".into());
         }
+        let task = match commands::split(&task) {
+            Some((name, arguments)) => Commands::load(&project, &personal).prompt(name, arguments)?,
+            None => task,
+        };
         let end = agent.turn(&task, &mut ui).map_err(|e| e.to_string())?;
         return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    chat(&mut agent, &mut ui, &project, &home, args.yes);
+    chat(&mut agent, &mut ui, &project, &home, &personal, args.yes);
     Ok(ExitCode::SUCCESS)
 }
 
-fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, yes: bool) {
+fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, personal: &Path, yes: bool) {
     let folder = match project.strip_prefix(home) {
         Ok(rest) => PathBuf::from("~").join(rest),
         Err(_) => project.to_path_buf(),
@@ -184,7 +191,16 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, yes: 
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match word {
             "/exit" | "/quit" => return,
-            "/help" => ui.say(HELP),
+            "/help" => {
+                ui.say(HELP);
+                let commands = Commands::load(project, personal);
+                if !commands.list.is_empty() {
+                    ui.say(&format!("\nYour commands:\n{}", visible(&commands.describe())));
+                }
+                for problem in commands.problems {
+                    ui.notice(&problem);
+                }
+            }
             "/clear" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
@@ -203,10 +219,19 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, yes: 
                     Err(e) => ui.notice(&e),
                 }
             }
-            // A path such as /etc/hosts may start a normal message.
-            w if w.starts_with('/') && !w[1..].contains('/') => ui.notice(&format!("Unknown command {w}.\n{HELP}")),
             _ => {
-                match agent.turn(line, ui) {
+                // Read each time, so an edited command works right away.
+                let message = match commands::split(line) {
+                    Some((name, arguments)) => match Commands::load(project, personal).prompt(name, arguments) {
+                        Ok(prompt) => prompt,
+                        Err(e) => {
+                            ui.notice(&format!("{e}\nSee /help for all commands."));
+                            continue;
+                        }
+                    },
+                    None => line.to_string(),
+                };
+                match agent.turn(&message, ui) {
                     Ok(_) => {}
                     Err(e @ (Error::NotRunning(_) | Error::Lost(_))) => {
                         ui.notice(&format!("{e}\nYour conversation is kept. Say \"continue\" to try again."));

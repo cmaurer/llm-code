@@ -31,6 +31,31 @@ With `-p`, edits and commands are refused unless you add `--yes`.
 In the chat: `/model`, `/clear`, `/context`, `/help`, `/exit`. Ctrl-C stops the
 current reply or command.
 
+## Your own commands
+
+Save a prompt you use often as a Markdown file, and run it by name:
+
+- `.llm-code/commands/review.md` in a project, to share it with the project
+- `~/.config/llm-code/commands/review.md`, to have it everywhere
+
+For example:
+
+    ---
+    description: Review one file for bugs
+    argument-hint: [file]
+    ---
+    Read $1. List up to 5 likely bugs, each with its line number and a
+    one-sentence reason. Do not change any files.
+
+Then type `/review src/main.rs`, or run `llm-code -p "/review src/main.rs"`.
+
+`$ARGUMENTS` stands for everything after the name, and `$1` to `$9` for single
+words or "quoted parts". Both header lines are optional. If a project and a
+personal command share a name, the project's is used. `/help` lists them all.
+
+Simple Claude Code commands can be copied over as they are. Running shell commands with
+`` !`...` `` and including files with `@` are not supported.
+
 ## Settings
 
 `~/.config/llm-code/config.toml`, all optional:
