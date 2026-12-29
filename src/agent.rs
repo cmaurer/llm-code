@@ -12,6 +12,7 @@ use crate::message::{Message, ToolCall};
 use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
 use crate::request;
 use crate::session::Session;
+use crate::superseded;
 use crate::text::clip;
 use crate::tools::{Pending, Prepared, Toolbox, overview};
 
@@ -147,6 +148,9 @@ impl Agent {
     /// Handles one message from the user.
     pub fn turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<End, Error> {
         self.trim_noted = false;
+        // Clearing makes Ollama read everything after it again, so it is done only
+        // between requests, and only when it frees a good part of the context.
+        self.clear_superseded(self.limit / 8);
         self.push(Message::user(input), ui);
         let mut steps = 0;
         let mut last: Option<ToolCall> = None;
@@ -225,8 +229,19 @@ impl Agent {
         }
     }
 
+    /// Clears results that newer ones replace, if that frees at least `tokens`.
+    fn clear_superseded(&mut self, tokens: usize) {
+        let (found, bytes) = superseded::find(&self.messages);
+        if bytes / 4 >= tokens {
+            superseded::clear(&mut self.messages, &found);
+        }
+    }
+
     /// One model reply. `None` if the user stopped it or it cannot fit.
     fn ask(&mut self, ui: &mut dyn Ui) -> Result<Option<Reply>, Error> {
+        if self.meter.estimate(&self.messages) > self.limit * 3 / 4 {
+            self.clear_superseded(0);
+        }
         let cleared = cleared_now(&self.messages);
         let trimmed = trim(&mut self.messages, &self.meter, self.limit * 3 / 4, self.limit / 2);
         // Clearing output from earlier requests is routine. Say so only when it

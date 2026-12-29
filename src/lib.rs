@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod command;
+pub mod condense;
 pub mod config;
 pub mod context;
 pub mod edit;
@@ -11,6 +12,7 @@ pub mod ollama;
 pub mod request;
 pub mod scope;
 pub mod session;
+pub mod superseded;
 pub mod text;
 pub mod tools;
 pub mod ui;

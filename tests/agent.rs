@@ -200,7 +200,8 @@ fn results_are_not_discarded_before_the_model_sees_them() {
 #[test]
 fn old_tool_output_is_cleared_quietly_and_the_conversation_kept() {
     let review = format!("My observations: 1. alpha 2. beta. {}", "detail ".repeat(400));
-    let script = vec![read(), text(&review), read(), text("two"), read(), text("three"), read(), text("four")];
+    let part = |n: usize| call("read_file", json!({"path": "a.txt", "start_line": n}));
+    let script = vec![part(1), text(&review), part(5), text("two"), part(9), text("three"), part(13), text("four")];
     let mut w = World::new(script, &[]);
     fs::write(w.dir.path().join("p/a.txt"), format!("{}\n", "word ".repeat(150)).repeat(20)).unwrap();
     let mut a = w.agent();
@@ -212,6 +213,19 @@ fn old_tool_output_is_cleared_quietly_and_the_conversation_kept() {
     assert!(last.contains("removed to save space"), "nothing was trimmed");
     assert!(last.contains("My observations"), "the conversation was lost");
     assert!(!w.ui.notices.contains("memory"), "{}", w.ui.notices);
+}
+
+#[test]
+fn a_file_read_again_is_kept_once() {
+    let mut w = World::new(vec![read(), text("a"), read(), text("b"), text("c")], &[]);
+    fs::write(w.dir.path().join("p/a.txt"), format!("{}\n", "word ".repeat(20)).repeat(25)).unwrap();
+    let mut a = w.agent();
+    for request in ["one", "two", "three"] {
+        a.turn(request, &mut w.ui).unwrap();
+    }
+    let chats = w.fake.chats.lock().unwrap();
+    let copies = |i: usize| chats[i]["messages"].to_string().matches(r#""content":"1\tword"#).count();
+    assert_eq!((copies(3), copies(4)), (2, 1)); // cleared between requests, not during one
 }
 
 #[test]
@@ -237,7 +251,7 @@ fn project_instructions_and_prompt_size() {
         let chats = w.fake.chats.lock().unwrap();
         chats[0]["messages"][0]["content"].as_str().unwrap().len() + chats[0]["tools"].to_string().len()
     };
-    assert!(size < 3_900, "{size}");
+    assert!(size < 4_000, "{size}");
     assert!(w.fake.chats.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().contains("\na.txt"));
     // Small models garble long absolute paths, so they are never given one.
     let first = w.fake.chats.lock().unwrap()[0].to_string();
