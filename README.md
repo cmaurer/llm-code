@@ -37,6 +37,9 @@ In the chat:
 - `/undo` reverses the file edits of the last request that made any. Repeat it to
   go further back, until you exit. It does not reverse what commands did, and it
   changes nothing if one of the files was edited since.
+- `/compact` replaces a long conversation with a short summary to free up context.
+  Your requests, the edited files and the latest exchange are kept. Say what
+  matters most with, for example, `/compact the parser bug`.
 - `/model`, `/clear`, `/context`, `/help` and `/exit` do what they say.
 - Ctrl-C stops the current reply or command.
 

@@ -38,6 +38,7 @@ const HELP: &str = "\
 !command        run a command yourself and show the model the result
 /undo           reverse the file edits of the last request that made any
 /model [name]   switch model until you exit
+/compact [note] shorten the conversation to a summary; the note says what matters
 /clear          start a new conversation
 /context        show how full the model's memory is
 /help           show this help
@@ -225,6 +226,19 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, perso
                     ui.notice(&problem);
                 }
             }
+            "/compact" => {
+                match agent.compact(rest.trim(), ui) {
+                    Ok(Some((before, after))) => ui.say(&format!(
+                        "Shortened the conversation from about {:.1}K to {:.1}K tokens.",
+                        before as f64 / 1000.0,
+                        after as f64 / 1000.0
+                    )),
+                    Ok(None) => ui.say("The conversation is already short, so nothing was changed."),
+                    Err(Error::Interrupted) => ui.notice("Stopped. Nothing was changed."),
+                    Err(e) => ui.notice(&format!("{e}\nNothing was changed.")),
+                }
+                show_usage(agent, ui);
+            }
             "/clear" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
@@ -270,7 +284,8 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, perso
 
 fn show_usage(agent: &Agent, ui: &mut Terminal) {
     let (used, limit) = agent.usage();
-    ui.tool(&format!("[about {:.1}K of {:.1}K context used]", used as f64 / 1000.0, limit as f64 / 1000.0));
+    let hint = if used > limit * 3 / 5 { "; /compact frees space" } else { "" };
+    ui.tool(&format!("[about {:.1}K of {:.1}K context used{hint}]", used as f64 / 1000.0, limit as f64 / 1000.0));
 }
 
 /// Installed models that run here and can call tools.
