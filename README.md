@@ -58,3 +58,7 @@ Conversations are saved in `~/.local/share/llm-code/sessions/`.
     cargo test --test live -- --ignored --nocapture    # real tasks on real models
 
 See `docs/superpowers/specs/` for the design. macOS and Linux only.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
