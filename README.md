@@ -92,7 +92,9 @@ name files with `@`. Running shell commands with `` !`...` `` is not supported.
     temperature = 0.1
 
 Anything you leave out is up to the model and Ollama, so start without
-`[options]`: most models come with values chosen by their authors. The options
+`[options]`: most models come with values chosen by their authors. The exception
+is `temperature`: small models make more mistakes when it is high, so at most 0.2
+is used unless you set it. The options
 are `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`,
 `seed` and `stop`. Setting `stop` replaces the model's own stop texts, which can
 break a model that needs them. Ollama's documentation

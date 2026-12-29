@@ -112,13 +112,13 @@ fn settings_reach_ollama() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join(".config/llm-code");
     fs::create_dir_all(&folder).unwrap();
-    let fake = serve(vec![text("ok"), text("ok"), text("ok")]);
+    let fake = serve(vec![text("ok"), text("ok"), text("ok"), text("ok")]);
     let args = ["-p", "hi", "-m", "tiny:1b", "--url", &fake.url];
     let sent = |n: usize| fake.chats.lock().unwrap()[n].clone();
 
     run(&dir, &args, &[]);
-    let options = sent(0)["options"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(options, ["num_ctx", "num_predict"]); // the model's own defaults apply
+    assert_eq!(sent(0)["options"]["temperature"], 0.2);
+    assert_eq!(sent(0)["options"].as_object().unwrap().len(), 3); // with num_ctx and num_predict
     assert!(sent(0).get("think").is_none() && sent(0).get("keep_alive").is_none());
 
     let config = "keep_alive = \"30m\"\nthink = true\n[models.\"tiny:1b\"]\ncontext = 4096\nthink = false\n\
@@ -130,4 +130,7 @@ fn settings_reach_ollama() {
 
     run(&dir, &[&args[..], &["--think", "high", "--context", "2048"]].concat(), &[]);
     assert_eq!((&sent(2)["think"], &sent(2)["options"]["num_ctx"]), (&"high".into(), &2048.into()));
+
+    run(&dir, &["-p", "hi", "-m", "cool:1b", "--url", &fake.url], &[]);
+    assert!(sent(3)["options"].get("temperature").is_none()); // its own is low enough
 }

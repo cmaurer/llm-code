@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 const DEFAULT_CONTEXT: usize = 8192;
+/// Small models make more mistakes in code and tool calls above this.
+const MAX_TEMPERATURE: f64 = 0.2;
 
 /// A length of time as Ollama reads it, such as 30m or 1h30m.
 static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?(\d+(\.\d+)?(ms|s|m|h))+$").unwrap());
@@ -110,6 +112,16 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self { context: DEFAULT_CONTEXT, think: None, keep_alive: None, options: Map::new() }
+    }
+}
+
+impl Settings {
+    /// Lowers a model's `own` temperature if it is too high for coding. One that
+    /// the user set stays as it is. Ollama uses 0.8 for models without one.
+    pub fn limit_temperature(&mut self, own: Option<f64>) {
+        if !self.options.contains_key("temperature") && own.is_none_or(|t| t > MAX_TEMPERATURE) {
+            self.options.insert("temperature".into(), json!(MAX_TEMPERATURE));
+        }
     }
 }
 
@@ -302,6 +314,20 @@ think = true
         c.chosen = ModelConfig { context: Some(2048), think: Some(Think::parse("off")), ..Default::default() };
         let s = c.settings("big:1b");
         assert_eq!((s.context, s.think), (2048, Some(Think::Switch(false))));
+    }
+
+    #[test]
+    fn a_high_temperature_must_be_chosen_by_the_user() {
+        let limited = |set: Option<f64>, own: Option<f64>| {
+            let mut s = Settings::default();
+            s.options.extend(set.map(|t| ("temperature".to_string(), json!(t))));
+            s.limit_temperature(own);
+            s.options.get("temperature").and_then(Value::as_f64)
+        };
+        assert_eq!(limited(None, Some(0.9)), Some(0.2));
+        assert_eq!(limited(None, None), Some(0.2));
+        assert_eq!(limited(None, Some(0.1)), None);
+        assert_eq!(limited(Some(1.0), Some(0.1)), Some(1.0));
     }
 
     #[test]

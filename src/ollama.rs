@@ -50,6 +50,8 @@ pub struct ModelInfo {
     pub cloud: bool,
     /// The thinking settings it accepts. Empty if it does not say.
     pub thinking: Vec<Value>,
+    /// The temperature its author chose.
+    pub temperature: Option<f64>,
 }
 
 pub enum Piece<'a> {
@@ -97,7 +99,14 @@ impl Client {
         let reply = self.json("POST", "/api/show", &json!({"model": model}).to_string())?;
         let tools = reply["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v == "tools"));
         let thinking = reply["thinking"]["values"].as_array().cloned().unwrap_or_default();
-        Ok(ModelInfo { tools, thinking, cloud: cloud_name(model) || is_remote(&reply) })
+        // One setting per line: a name, spaces, and a value.
+        let parameters = reply["parameters"].as_str().unwrap_or("");
+        let temperature = parameters
+            .lines()
+            .filter_map(|l| l.trim().split_once(char::is_whitespace))
+            .find(|(name, _)| *name == "temperature")
+            .and_then(|(_, value)| value.trim().parse().ok());
+        Ok(ModelInfo { tools, thinking, temperature, cloud: cloud_name(model) || is_remote(&reply) })
     }
 
     /// The context size Ollama really gave a loaded model.

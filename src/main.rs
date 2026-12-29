@@ -147,8 +147,7 @@ fn run() -> Result<ExitCode, String> {
             model
         }
     };
-    let settings = config.settings(&model);
-    check_think(&client, &model, &settings, &mut ui);
+    let settings = settings_for(&client, &config, &model, &mut ui);
     let options = Options {
         model,
         settings,
@@ -282,8 +281,7 @@ fn chat(
                 match chosen {
                     Ok(model) => {
                         ui.say(&format!("Using {model}."));
-                        let settings = config.settings(&model);
-                        check_think(agent.client(), &model, &settings, ui);
+                        let settings = settings_for(agent.client(), config, &model, ui);
                         agent.set_model(model, settings);
                     }
                     Err(e) => ui.notice(&e),
@@ -353,14 +351,18 @@ fn check_model(client: &Client, model: &str) -> Result<(), String> {
     }
 }
 
-/// Warns about a thinking setting that Ollama would silently ignore.
-fn check_think(client: &Client, model: &str, settings: &Settings, ui: &mut Terminal) {
+/// The settings for `model`. Warns about a thinking setting that Ollama would
+/// silently ignore.
+fn settings_for(client: &Client, config: &Config, model: &str, ui: &mut Terminal) -> Settings {
+    let mut settings = config.settings(model);
+    let info = client.show(model).ok();
+    settings.limit_temperature(info.as_ref().and_then(|i| i.temperature));
     if let Some(think) = &settings.think
-        && let Ok(info) = client.show(model)
-        && let Some(problem) = think.problem(&info.thinking)
+        && let Some(problem) = info.and_then(|i| think.problem(&i.thinking))
     {
         ui.notice(&problem);
     }
+    settings
 }
 
 fn choose_model(client: &Client, ui: &mut Terminal) -> Result<String, String> {

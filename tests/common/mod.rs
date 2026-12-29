@@ -94,6 +94,10 @@ fn answer(
         "/api/show" => {
             return match body["model"].as_str().unwrap_or("") {
                 "tiny:1b" => whole(&mut stream, 200, &json!({"capabilities": ["completion", "tools"]})),
+                "cool:1b" => {
+                    let parameters = "top_k                          50\ntemperature                    0.1";
+                    whole(&mut stream, 200, &json!({"capabilities": ["tools"], "parameters": parameters}))
+                }
                 "notools:1b" => whole(&mut stream, 200, &json!({"capabilities": ["completion"]})),
                 "far" => whole(&mut stream, 200, &json!({"capabilities": ["tools"], "remote_host": "https://x"})),
                 m => whole(&mut stream, 404, &json!({"error": format!("model '{m}' not found")})),
