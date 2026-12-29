@@ -84,3 +84,25 @@ fn problems_are_explained() {
     fails(&["--context", "abc"], "not a whole number");
     fails(&["--wat"], "Unknown option");
 }
+
+#[test]
+fn saved_commands_become_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let personal = dir.path().join(".config/llm-code/commands");
+    let project = dir.path().join("p/.llm-code/commands");
+    fs::create_dir_all(&personal).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(personal.join("review.md"), "personal").unwrap();
+    fs::write(project.join("review.md"), "---\ndescription: Review\n---\nReview $1 for $2.\n").unwrap();
+    let fake = serve(vec![text("ok")]);
+    let args = |task| ["-p", task, "-m", "tiny:1b", "--url", &fake.url].map(String::from);
+    let run = |task| {
+        let args = args(task);
+        run(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[])
+    };
+    let (out, err) = run("/review src/a.rs \"unsafe code\"");
+    assert!(out.status.success(), "{err}");
+    assert_eq!(fake.chats.lock().unwrap()[0]["messages"][1]["content"], "Review src/a.rs for unsafe code.");
+    let (out, err) = run("/revew x");
+    assert!(!out.status.success() && err.contains("Unknown command /revew") && err.contains("/review"), "{err}");
+}

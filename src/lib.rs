@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod command;
+pub mod commands;
 pub mod condense;
 pub mod config;
 pub mod context;
