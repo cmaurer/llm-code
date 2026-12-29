@@ -1,0 +1,199 @@
+mod common;
+
+use std::fs;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use common::*;
+use llm_code::agent::{Agent, Approval, End, Options, Ui};
+use llm_code::http::Address;
+use llm_code::ollama::{Client, Error};
+use llm_code::tools::Pending;
+use serde_json::{Value, json};
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct Script2 {
+    answers: Vec<Approval>,
+    go_on: bool,
+    asked: usize,
+    questions: usize,
+    shown: String,
+    notices: String,
+}
+
+impl Ui for Script2 {
+    fn waiting(&mut self) {}
+    fn thinking(&mut self) {}
+    fn text(&mut self, t: &str) {
+        self.shown.push_str(t);
+    }
+    fn end_text(&mut self) {}
+    fn tool(&mut self, _: &str) {}
+    fn notice(&mut self, t: &str) {
+        self.notices.push_str(t);
+    }
+    fn preview(&mut self, _: &Pending) {}
+    fn approve(&mut self, _: &Pending) -> Approval {
+        self.asked += 1;
+        self.answers.remove(0)
+    }
+    fn ask_continue(&mut self, _: &str) -> bool {
+        self.questions += 1;
+        self.go_on
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    fake: Fake,
+    ui: Script2,
+}
+
+impl World {
+    fn new(script: Vec<Script>, answers: &[Approval]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("p")).unwrap();
+        fs::write(dir.path().join("p/a.txt"), "one\ntwo\n").unwrap();
+        Self { dir, fake: serve(script), ui: Script2 { answers: answers.to_vec(), ..Default::default() } }
+    }
+    fn agent(&mut self) -> Agent {
+        let options = Options {
+            model: "tiny:1b".into(),
+            context: 8192,
+            command_timeout: Duration::from_secs(5),
+            project: self.dir.path().join("p").canonicalize().unwrap(),
+            sessions: self.dir.path().join("s"),
+        };
+        Agent::new(Client::new(Address::parse(&self.fake.url).unwrap(), &NEVER), options, &NEVER, &mut self.ui)
+    }
+    fn file(&self) -> String {
+        fs::read_to_string(self.dir.path().join("p/a.txt")).unwrap()
+    }
+    /// The last message the model was sent in request `n`.
+    fn sent(&self, n: usize) -> Value {
+        self.fake.chats.lock().unwrap()[n]["messages"].as_array().unwrap().last().unwrap().clone()
+    }
+}
+
+fn read() -> Script {
+    call("read_file", json!({"path": "a.txt"}))
+}
+fn edit(old: &str, new: &str) -> Script {
+    call("edit_file", json!({"path": "a.txt", "old_text": old, "new_text": new}))
+}
+
+#[test]
+fn reads_edits_and_answers() {
+    let mut w = World::new(vec![read(), edit("two", "2"), text("Done.")], &[Approval::Yes]);
+    let mut a = w.agent();
+    assert_eq!(a.turn("change it", &mut w.ui).unwrap(), End::Finished);
+    assert_eq!((w.file().as_str(), w.ui.shown.as_str()), ("one\n2\n", "Done."));
+    assert_eq!(w.sent(1), json!({"role": "tool", "tool_name": "read_file", "content": "1\tone\n2\ttwo\n"}));
+    assert_eq!(a.usage().1, 4096); // the smaller size Ollama reported
+}
+
+#[test]
+fn declining_changes_nothing_and_tells_the_model() {
+    let mut w = World::new(vec![edit("two", "2"), text("ok")], &[Approval::No]);
+    w.agent().turn("x", &mut w.ui).unwrap();
+    assert_eq!(w.file(), "one\ntwo\n");
+    assert!(w.sent(1)["content"].as_str().unwrap().contains("declined"));
+}
+
+#[test]
+fn stopping_skips_the_remaining_calls() {
+    let e = json!({"path": "a.txt", "old_text": "two", "new_text": "2"});
+    let mut w = World::new(vec![calls(&[("edit_file", e.clone()), ("edit_file", e)]), text("ok")], &[Approval::Stop]);
+    let mut a = w.agent();
+    assert_eq!(a.turn("x", &mut w.ui).unwrap(), End::Stopped);
+    assert_eq!((w.file().as_str(), w.ui.asked), ("one\ntwo\n", 1));
+    a.turn("again", &mut w.ui).unwrap();
+    assert_eq!(w.fake.chats.lock().unwrap()[1]["messages"].as_array().unwrap().len(), 6);
+}
+
+#[test]
+fn always_covers_edits_but_only_the_same_command() {
+    let run = |c: &str| call("run_command", json!({"command": c}));
+    let script = vec![edit("one", "1"), edit("two", "2"), run("echo a"), run("echo a"), run("echo b"), text("ok")];
+    let mut w = World::new(script, &[Approval::Always, Approval::Always, Approval::Yes]);
+    w.agent().turn("x", &mut w.ui).unwrap();
+    assert_eq!((w.file().as_str(), w.ui.asked), ("1\n2\n", 3));
+}
+
+#[test]
+fn repeated_calls_are_stopped() {
+    let mut w = World::new(vec![read(), read(), read(), read()], &[]);
+    assert_eq!(w.agent().turn("x", &mut w.ui).unwrap(), End::Stopped);
+    assert_eq!((w.ui.questions, w.fake.chats.lock().unwrap().len()), (1, 3));
+}
+
+#[test]
+fn long_runs_ask_before_going_on() {
+    let script = (1..60).map(|i| call("search", json!({"query": format!("q{i}")}))).collect();
+    let mut w = World::new(script, &[]);
+    assert_eq!(w.agent().turn("x", &mut w.ui).unwrap(), End::Stopped);
+    assert_eq!((w.ui.questions, w.fake.chats.lock().unwrap().len()), (1, 25));
+}
+
+#[test]
+fn bad_calls_are_explained_or_retried() {
+    let script = vec![
+        Script::Status(500, json!({"error": "error parsing tool call: raw='{'"})),
+        call("read_file", json!({})),
+        text(r#"{"name": "read_file", "arguments": {"path": "a.txt"}}"#),
+        text("ok"),
+    ];
+    let mut w = World::new(script, &[]);
+    assert_eq!(w.agent().turn("x", &mut w.ui).unwrap(), End::Finished);
+    assert!(w.sent(2)["content"].as_str().unwrap().contains("read_file needs path"));
+    assert_eq!(w.sent(3)["content"], "1\tone\n2\ttwo\n");
+}
+
+#[test]
+fn a_lost_connection_keeps_the_conversation() {
+    let mut w = World::new(vec![Script::Drop("half"), text("ok")], &[]);
+    let mut a = w.agent();
+    assert!(matches!(a.turn("first", &mut w.ui), Err(Error::Lost(_))));
+    drop(a);
+    let mut a = w.agent();
+    assert_eq!(a.resume().unwrap(), 2);
+    a.turn("continue", &mut w.ui).unwrap();
+    let chats = w.fake.chats.lock().unwrap();
+    let sent: Vec<_> = chats[1]["messages"].as_array().unwrap()[1..].iter().map(|m| m["content"].clone()).collect();
+    assert_eq!(sent, ["first", "half", "continue"]);
+}
+
+#[test]
+fn long_conversations_stay_within_the_limit() {
+    let big = "word ".repeat(1400);
+    let mut w = World::new((0..8).map(|_| read()).chain([text("ok")]).collect(), &[]);
+    fs::write(w.dir.path().join("p/a.txt"), &big).unwrap();
+    w.ui.go_on = true;
+    let mut a = w.agent();
+    for _ in 0..6 {
+        let _ = a.turn(&big[..2000], &mut w.ui);
+        let (used, limit) = a.usage();
+        assert!(used < limit, "{used} of {limit}");
+    }
+    assert!(w.ui.notices.contains("getting long"));
+}
+
+#[test]
+fn project_instructions_and_prompt_size() {
+    let mut w = World::new(vec![text("a"), text("b")], &[]);
+    w.agent().turn("x", &mut w.ui).unwrap();
+    let size = {
+        let chats = w.fake.chats.lock().unwrap();
+        chats[0]["messages"][0]["content"].as_str().unwrap().len() + chats[0]["tools"].to_string().len()
+    };
+    assert!(size < 3_900, "{size}");
+    fs::write(w.dir.path().join("p/CLAUDE.md"), "claude rules").unwrap();
+    fs::write(w.dir.path().join("p/AGENTS.md"), format!("agent rules {}", "x".repeat(9000))).unwrap();
+    w.agent().turn("x", &mut w.ui).unwrap();
+    let chats = w.fake.chats.lock().unwrap();
+    let system = chats[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("agent rules") && !system.contains("claude rules") && system.len() < 5_500);
+    assert!(w.ui.notices.contains("AGENTS.md is long"));
+}

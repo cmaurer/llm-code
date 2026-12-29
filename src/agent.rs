@@ -1,0 +1,355 @@
+//! The loop: ask the model, run the tools it calls, repeat until it answers.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::context::{Meter, trim};
+use crate::message::{Message, ToolCall};
+use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
+use crate::request;
+use crate::session::Session;
+use crate::text::clip;
+use crate::tools::{Pending, Prepared, Toolbox};
+
+const STEP_LIMIT: usize = 25;
+const REPEAT_LIMIT: usize = 3;
+const MAX_INSTRUCTIONS: usize = 3_500;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Approval {
+    Yes,
+    No,
+    Always,
+    /// Decline and end the turn.
+    Stop,
+}
+
+/// Everything the agent shows to or asks of the user.
+pub trait Ui {
+    fn waiting(&mut self);
+    fn thinking(&mut self);
+    fn text(&mut self, text: &str);
+    fn end_text(&mut self);
+    fn tool(&mut self, summary: &str);
+    fn notice(&mut self, text: &str);
+    /// Shows a change. Called for every change, also when already approved.
+    fn preview(&mut self, change: &Pending);
+    fn approve(&mut self, change: &Pending) -> Approval;
+    fn ask_continue(&mut self, question: &str) -> bool;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum End {
+    Finished,
+    Stopped,
+}
+
+pub struct Agent {
+    client: Client,
+    model: String,
+    /// Context to ask Ollama for, and what it really gives.
+    context: usize,
+    limit: usize,
+    limit_known: bool,
+    toolbox: Toolbox,
+    tools: Value,
+    messages: Vec<Message>,
+    meter: Meter,
+    project: PathBuf,
+    sessions: PathBuf,
+    session: Option<Session>,
+    allow_edits: bool,
+    allow_commands: HashSet<String>,
+    interrupt: &'static AtomicBool,
+}
+
+pub struct Options {
+    pub model: String,
+    pub context: usize,
+    pub command_timeout: Duration,
+    /// Canonical project folder.
+    pub project: PathBuf,
+    /// Folder for saved conversations.
+    pub sessions: PathBuf,
+}
+
+impl Agent {
+    pub fn new(client: Client, options: Options, interrupt: &'static AtomicBool, ui: &mut dyn Ui) -> Self {
+        let tools = request::definitions();
+        let mut agent = Self {
+            client,
+            model: String::new(),
+            context: options.context,
+            limit: options.context,
+            limit_known: false,
+            toolbox: Toolbox::new(options.project.clone(), options.command_timeout, interrupt),
+            meter: Meter::new(tools.to_string().len()),
+            tools,
+            messages: vec![Message::system(system_prompt(&options.project, ui))],
+            project: options.project,
+            sessions: options.sessions,
+            session: None,
+            allow_edits: false,
+            allow_commands: HashSet::new(),
+            interrupt,
+        };
+        agent.set_model(options.model);
+        agent
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn set_model(&mut self, model: String) {
+        self.model = model;
+        self.limit = self.context;
+        self.limit_known = false;
+        self.meter = Meter::new(self.tools.to_string().len());
+        self.toolbox.fit_context(self.limit);
+    }
+
+    /// Estimated tokens in use, and the most that fit.
+    pub fn usage(&self) -> (usize, usize) {
+        (self.meter.estimate(&self.messages), self.limit)
+    }
+
+    /// Starts a new conversation. Standing approvals end with the old one.
+    pub fn clear(&mut self) {
+        self.messages.truncate(1);
+        self.session = None;
+        self.toolbox.forget();
+        self.allow_edits = false;
+        self.allow_commands.clear();
+    }
+
+    /// Continues the last conversation in this project. Returns its length.
+    pub fn resume(&mut self) -> std::io::Result<usize> {
+        let Some((session, messages)) = Session::latest(&self.sessions, &self.project)? else { return Ok(0) };
+        let count = messages.len();
+        self.clear();
+        self.messages.extend(messages);
+        self.session = Some(session);
+        Ok(count)
+    }
+
+    /// Handles one message from the user.
+    pub fn turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<End, Error> {
+        self.push(Message::user(input), ui);
+        let mut steps = 0;
+        let mut last: Option<ToolCall> = None;
+        let mut repeats = 0;
+        loop {
+            if steps == STEP_LIMIT {
+                if !ui.ask_continue(&format!("The model has taken {STEP_LIMIT} steps. Keep going?")) {
+                    return Ok(End::Stopped);
+                }
+                steps = 0;
+            }
+            steps += 1;
+            let reply = match self.ask(ui)? {
+                Some(reply) => reply,
+                None => return Ok(End::Stopped),
+            };
+            let Reply { mut content, tool_calls: mut calls, cut_off, .. } = reply;
+            if calls.is_empty() {
+                calls = request::from_text(&content);
+                if !calls.is_empty() {
+                    content.clear();
+                }
+            }
+            let empty = content.trim().is_empty();
+            if !(empty && calls.is_empty()) {
+                self.push(Message::assistant(content, calls.clone()), ui);
+            }
+            if cut_off {
+                ui.notice("The reply was cut off at its length limit.");
+            }
+            if calls.is_empty() {
+                if empty && !cut_off {
+                    ui.notice("The model gave an empty reply. Try rephrasing your request.");
+                }
+                return Ok(if empty { End::Stopped } else { End::Finished });
+            }
+
+            let mut stopped = false;
+            for call in calls {
+                let name = call.function.name.clone();
+                if stopped {
+                    self.push(Message::tool(&name, "Not run: the user stopped."), ui);
+                    continue;
+                }
+                let same = last.as_ref().is_some_and(|l| l.function == call.function);
+                repeats = if same { repeats + 1 } else { 1 };
+                if repeats >= REPEAT_LIMIT {
+                    let question =
+                        format!("The model called {name} {REPEAT_LIMIT} times in a row with the same input. Keep going?");
+                    if ui.ask_continue(&question) {
+                        repeats = 1;
+                    } else {
+                        stopped = true;
+                        self.push(Message::tool(&name, "Not run: this call was repeated without progress."), ui);
+                        continue;
+                    }
+                }
+                last = Some(call.clone());
+                let (result, stop) = self.run(&call, ui);
+                self.push(Message::tool(&name, result), ui);
+                stopped = stop || self.interrupt.load(Ordering::Relaxed);
+            }
+            if stopped {
+                ui.notice("Stopped.");
+                return Ok(End::Stopped);
+            }
+        }
+    }
+
+    /// One model reply. `None` if the user stopped it or it cannot fit.
+    fn ask(&mut self, ui: &mut dyn Ui) -> Result<Option<Reply>, Error> {
+        let trimmed = trim(&mut self.messages, &self.meter, self.limit * 3 / 4);
+        if trimmed.any() {
+            ui.notice("The conversation is getting long, so older content was removed from the model's memory.");
+        }
+        let used = self.meter.estimate(&self.messages);
+        if used + 256 > self.limit {
+            ui.notice("This request is too large for the model's context. Shorten it, or raise --context.");
+            return Ok(None);
+        }
+        let mut retries = 2;
+        let reply = loop {
+            ui.waiting();
+            let request = ChatRequest {
+                model: &self.model,
+                messages: &self.messages,
+                tools: &self.tools,
+                context: self.context,
+                max_reply: self.limit - used,
+            };
+            let result = self.client.chat(&request, &mut |piece| match piece {
+                Piece::Thinking => ui.thinking(),
+                Piece::Text(t) => ui.text(t),
+            });
+            ui.end_text();
+            match result {
+                Ok(reply) => break reply,
+                // Ollama rejects some malformed tool calls itself. Another try often works.
+                Err((Error::Api(e), _)) if retries > 0 && e.to_lowercase().contains("tool call") => {
+                    retries -= 1;
+                    ui.notice("The model made a malformed tool call. Trying again.");
+                }
+                Err((e, partial)) => {
+                    if !partial.trim().is_empty() {
+                        self.push(Message::assistant(partial, vec![]), ui);
+                    }
+                    if e == Error::Interrupted {
+                        ui.notice("Stopped.");
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        self.meter.calibrate(&self.messages, reply.prompt_tokens);
+        if !self.limit_known
+            && let Ok(actual) = self.client.context_length(&self.model)
+        {
+            self.limit_known = true;
+            self.limit = actual.unwrap_or(self.context).min(self.context);
+            self.toolbox.fit_context(self.limit);
+        }
+        Ok(Some(reply))
+    }
+
+    /// Runs one tool call. Returns the result for the model, and whether to stop.
+    fn run(&mut self, call: &ToolCall, ui: &mut dyn Ui) -> (String, bool) {
+        let prepared = request::parse(&call.function.name, &call.function.arguments)
+            .and_then(|request| self.toolbox.prepare(request));
+        let change = match prepared {
+            Ok(Prepared::Done { summary, result }) => {
+                ui.tool(&summary);
+                return (result, false);
+            }
+            Ok(Prepared::NeedsApproval(change)) => change,
+            Err(e) => {
+                ui.tool(&format!("{} failed: {}", call.function.name, clip(e.lines().next().unwrap_or(""), 160)));
+                return (format!("Error: {e}"), false);
+            }
+        };
+        ui.preview(&change);
+        let allowed = match &change {
+            Pending::Write { .. } => self.allow_edits,
+            Pending::Run { command } => self.allow_commands.contains(command),
+        };
+        if !allowed {
+            match ui.approve(&change) {
+                Approval::Yes => {}
+                Approval::Always => match &change {
+                    Pending::Write { .. } => self.allow_edits = true,
+                    Pending::Run { command } => {
+                        self.allow_commands.insert(command.clone());
+                    }
+                },
+                Approval::No => {
+                    return ("The user declined this, so it was not done. Do not repeat it.".into(), false);
+                }
+                Approval::Stop => return ("The user declined this and stopped.".into(), true),
+            }
+        }
+        match self.toolbox.commit(change) {
+            Ok((summary, result)) => {
+                ui.tool(&summary);
+                (result, false)
+            }
+            Err(e) => {
+                ui.tool(&format!("failed: {e}"));
+                (format!("Error: {e}"), false)
+            }
+        }
+    }
+
+    fn push(&mut self, message: Message, ui: &mut dyn Ui) {
+        let saved = match &mut self.session {
+            Some(s) => s.append(&message),
+            None => Session::create(&self.sessions, &self.project).and_then(|mut s| {
+                s.append(&message)?;
+                self.session = Some(s);
+                Ok(())
+            }),
+        };
+        if let Err(e) = saved {
+            ui.notice(&format!("Could not save the conversation: {e}"));
+        }
+        self.messages.push(message);
+    }
+}
+
+fn system_prompt(project: &Path, ui: &mut dyn Ui) -> String {
+    let mut prompt = format!(
+        "You are a coding agent working in the project folder {}. You have no internet access.\n\
+         - Use the tools to do the task yourself. Do not tell the user to do it.\n\
+         - Never guess what a file contains. Find it with search, then use read_file before editing.\n\
+         - Make the smallest change that does what was asked.\n\
+         - After changing code, check it with run_command, for example by running the tests.\n\
+         - If a tool fails, read the error and try something different.\n\
+         - Only say something works if a tool result showed it. When done, reply with a short summary.",
+        project.display()
+    );
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let Ok(text) = std::fs::read_to_string(project.join(name)) else { continue };
+        let shown = clip(text.trim(), MAX_INSTRUCTIONS);
+        if shown.len() < text.trim().len() {
+            ui.notice(&format!("{name} is long, so only the first {MAX_INSTRUCTIONS} characters are used."));
+        }
+        prompt.push_str(&format!("\n\nProject instructions from {name}:\n{shown}"));
+        break;
+    }
+    prompt
+}

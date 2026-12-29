@@ -1,0 +1,186 @@
+//! The terminal: streamed text, diffs and questions.
+
+use std::io::{IsTerminal, Write};
+
+use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
+use similar::TextDiff;
+
+use crate::agent::{Approval, Ui};
+use crate::text::{clean, safe, visible};
+use crate::tools::Pending;
+
+const DIM: &str = "2";
+const RED: &str = "31";
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+const BOLD: &str = "1";
+const MAX_RESULT_LINES: usize = 12;
+
+pub enum Input {
+    Line(String),
+    /// Ctrl-C
+    Cancel,
+    /// Ctrl-D
+    Exit,
+}
+
+pub struct Terminal {
+    /// `None` when running a single task, where nobody is asked anything.
+    editor: Option<DefaultEditor>,
+    /// Approve everything (`--yes`).
+    yes: bool,
+    color: bool,
+    status_shown: bool,
+    line_open: bool,
+}
+
+impl Terminal {
+    pub fn interactive(yes: bool) -> Result<Self, String> {
+        let editor = DefaultEditor::new().map_err(|e| format!("Could not set up the terminal: {e}"))?;
+        Ok(Self { editor: Some(editor), ..Self::single_task(yes) })
+    }
+
+    pub fn single_task(yes: bool) -> Self {
+        let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
+        Self { editor: None, yes, color, status_shown: false, line_open: false }
+    }
+
+    pub fn input(&mut self, prompt: &str) -> Input {
+        let Some(editor) = &mut self.editor else { return Input::Exit };
+        match editor.readline(prompt) {
+            Ok(line) => Input::Line(line),
+            Err(ReadlineError::Interrupted) => Input::Cancel,
+            Err(_) => Input::Exit,
+        }
+    }
+
+    pub fn remember(&mut self, line: &str) {
+        if let Some(editor) = &mut self.editor {
+            let _ = editor.add_history_entry(line);
+        }
+    }
+
+    pub fn say(&mut self, text: &str) {
+        self.line(BOLD, text);
+    }
+
+    fn paint(&self, style: &str, text: &str) -> String {
+        if self.color { format!("\x1b[{style}m{text}\x1b[0m") } else { text.to_string() }
+    }
+
+    /// Everything but the model's answer goes to stderr, so `-p` output can be piped.
+    fn line(&mut self, style: &str, text: &str) {
+        self.end_text();
+        eprintln!("{}", self.paint(style, text));
+    }
+
+    fn status(&mut self, text: &str) {
+        if self.color && !self.line_open {
+            eprint!("\r\x1b[K{}", self.paint(DIM, text));
+            self.status_shown = true;
+        }
+    }
+
+    fn clear_status(&mut self) {
+        if std::mem::take(&mut self.status_shown) {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
+impl Ui for Terminal {
+    fn waiting(&mut self) {
+        self.status("working...");
+    }
+
+    fn thinking(&mut self) {
+        self.status("thinking...");
+    }
+
+    fn text(&mut self, text: &str) {
+        self.clear_status();
+        // Skip blank lines before the answer starts.
+        let text = if self.line_open { text } else { text.trim_start() };
+        if !text.is_empty() {
+            print!("{}", safe(text));
+            let _ = std::io::stdout().flush();
+            self.line_open = true;
+        }
+    }
+
+    fn end_text(&mut self) {
+        self.clear_status();
+        if std::mem::take(&mut self.line_open) {
+            println!();
+        }
+    }
+
+    fn tool(&mut self, summary: &str) {
+        let summary = clean(summary);
+        let lines: Vec<&str> = summary.lines().collect();
+        let hidden = lines.len().saturating_sub(MAX_RESULT_LINES);
+        if hidden > 0 {
+            self.line(DIM, &format!("  ({hidden} earlier lines not shown)"));
+        }
+        for line in &lines[hidden..] {
+            self.line(DIM, &format!("  {line}"));
+        }
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.line(YELLOW, &visible(text));
+    }
+
+    fn preview(&mut self, change: &Pending) {
+        match change {
+            Pending::Run { command } => self.line(BOLD, &format!("\n  run: {}", visible(command))),
+            Pending::Write { shown, before, after, .. } => {
+                let verb = if before.is_some() { "edit" } else { "create" };
+                self.line(BOLD, &format!("\n  {verb} {}", visible(shown)));
+                let diff = TextDiff::from_lines(before.as_deref().unwrap_or(""), after.as_str());
+                for line in diff.unified_diff().context_radius(3).to_string().lines() {
+                    let style = match line.as_bytes().first() {
+                        Some(b'+') => GREEN,
+                        Some(b'-') => RED,
+                        _ => DIM,
+                    };
+                    self.line(style, &format!("  {}", visible(line)));
+                }
+            }
+        }
+    }
+
+    fn approve(&mut self, change: &Pending) -> Approval {
+        if self.yes {
+            return Approval::Yes;
+        }
+        if self.editor.is_none() {
+            self.notice("  Refused: running a single task without --yes.");
+            return Approval::No;
+        }
+        let (question, always) = match change {
+            Pending::Write { .. } => ("Apply?", "all edits"),
+            Pending::Run { .. } => ("Run?", "this command"),
+        };
+        loop {
+            match self.input(&format!("  {question} [y]es  [n]o  [a]lways allow {always} until exit: ")) {
+                Input::Line(l) => match l.trim().to_lowercase().as_str() {
+                    "y" | "yes" => return Approval::Yes,
+                    "n" | "no" => return Approval::No,
+                    "a" | "always" => return Approval::Always,
+                    _ => {}
+                },
+                Input::Cancel | Input::Exit => return Approval::Stop,
+            }
+        }
+    }
+
+    fn ask_continue(&mut self, question: &str) -> bool {
+        self.notice(question);
+        match self.input("  [y]es  [n]o: ") {
+            Input::Line(l) => matches!(l.trim().to_lowercase().as_str(), "y" | "yes"),
+            _ => false,
+        }
+    }
+}

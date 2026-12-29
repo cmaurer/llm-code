@@ -1,1 +1,281 @@
-fn main() {}
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use llm_code::agent::{Agent, End, Options, Ui};
+use llm_code::config::{self, Config};
+use llm_code::http::Address;
+use llm_code::ollama::{Client, Error};
+use llm_code::ui::{Input, Terminal};
+
+static INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+const USAGE: &str = "\
+llm-code: an offline coding agent powered by local Ollama models
+
+Usage: llm-code [options]        chat in the current folder
+       llm-code -p \"task\"        do one task and exit
+
+Options:
+  -p, --prompt <task>    Do one task. Edits and commands are refused without --yes
+  -y, --yes              Approve every edit and command without asking
+  -c, --continue         Continue the last conversation in this folder
+  -m, --model <name>     Model to use
+      --url <address>    Ollama address (default http://localhost:11434)
+      --context <n>      Context size in tokens (default 8192)
+      --timeout <s>      Seconds before a command is stopped (default 120)
+  -h, --help             Show this help
+  -V, --version          Show the version
+
+Settings file: ~/.config/llm-code/config.toml";
+
+const HELP: &str = "\
+/model [name]   switch model until you exit
+/clear          start a new conversation
+/context        show how full the model's memory is
+/help           show this help
+/exit           leave (or Ctrl-D)
+Ctrl-C stops the current reply or command.";
+
+#[derive(Default)]
+struct Args {
+    prompt: Option<String>,
+    yes: bool,
+    resume: bool,
+    model: Option<String>,
+    url: Option<String>,
+    context: Option<usize>,
+    timeout: Option<u64>,
+}
+
+fn parse_args() -> Result<Option<Args>, String> {
+    let mut args = Args::default();
+    let mut list = std::env::args().skip(1);
+    while let Some(arg) = list.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut value = || inline.clone().or_else(|| list.next()).ok_or(format!("{flag} needs a value."));
+        let number = |v: String| v.parse::<u64>().map_err(|_| format!("{v} is not a whole number."));
+        match flag.as_str() {
+            "-p" | "--prompt" => args.prompt = Some(value()?),
+            "-y" | "--yes" => args.yes = true,
+            "-c" | "--continue" => args.resume = true,
+            "-m" | "--model" => args.model = Some(value()?),
+            "--url" => args.url = Some(value()?),
+            "--context" => args.context = Some(number(value()?)? as usize),
+            "--timeout" => args.timeout = Some(number(value()?)?),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("llm-code {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            _ => return Err(format!("Unknown option {flag}. See llm-code --help.")),
+        }
+    }
+    Ok(Some(args))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    INTERRUPT.store(true, Ordering::Relaxed);
+}
+
+fn run() -> Result<ExitCode, String> {
+    let Some(args) = parse_args()? else { return Ok(ExitCode::SUCCESS) };
+    let home = std::env::home_dir().filter(|h| h.is_absolute()).ok_or("Could not find your home folder.")?;
+    let config_path = home.join(".config/llm-code/config.toml");
+    let mut config = Config::load(&config_path)?;
+    let saved_model = config.model.is_some();
+    config.model = args.model.or(config.model);
+    config.ollama_url = args.url.unwrap_or(config.ollama_url);
+    config.context = args.context.unwrap_or(config.context);
+    config.command_timeout = args.timeout.unwrap_or(config.command_timeout);
+    config.check()?;
+    let project = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map_err(|e| format!("Could not open the current folder: {e}"))?;
+
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t) };
+
+    let client = Client::new(Address::parse(&config.ollama_url)?, &INTERRUPT);
+    let mut ui = match args.prompt {
+        Some(_) => Terminal::single_task(args.yes),
+        None => Terminal::interactive(args.yes)?,
+    };
+    let model = match config.model {
+        Some(model) => {
+            check_model(&client, &model)?;
+            model
+        }
+        None => {
+            let model = choose_model(&client, &mut ui)?;
+            if !saved_model && let Err(e) = config::save_model(&config_path, &model) {
+                ui.notice(&format!("Could not save your choice of model: {e}"));
+            }
+            model
+        }
+    };
+    let options = Options {
+        model,
+        context: config.context,
+        command_timeout: Duration::from_secs(config.command_timeout),
+        project: project.clone(),
+        sessions: home.join(".local/share/llm-code/sessions"),
+    };
+    let mut agent = Agent::new(client, options, &INTERRUPT, &mut ui);
+    if args.resume {
+        match agent.resume() {
+            Ok(0) => ui.notice("No earlier conversation in this folder, so this is a new one."),
+            Ok(n) => ui.notice(&format!("Continuing your last conversation ({n} messages).")),
+            Err(e) => return Err(format!("Could not open the last conversation: {e}")),
+        }
+    }
+    if let Some(task) = args.prompt {
+        if task.trim().is_empty() {
+            return Err("The task is empty.".into());
+        }
+        let end = agent.turn(&task, &mut ui).map_err(|e| e.to_string())?;
+        return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
+    chat(&mut agent, &mut ui, &project, &home, args.yes);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn chat(agent: &mut Agent, ui: &mut Terminal, project: &Path, home: &Path, yes: bool) {
+    let folder = match project.strip_prefix(home) {
+        Ok(rest) => PathBuf::from("~").join(rest),
+        Err(_) => project.to_path_buf(),
+    };
+    ui.say(&format!("llm-code · {} · {} · /help for commands", agent.model(), folder.display()));
+    if yes {
+        ui.notice("--yes is on: edits and commands run without asking.");
+    }
+    loop {
+        let line = match ui.input("\n> ") {
+            Input::Line(line) => line,
+            Input::Cancel => {
+                ui.notice("Press Ctrl-D to exit.");
+                continue;
+            }
+            Input::Exit => return,
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        ui.remember(line);
+        INTERRUPT.store(false, Ordering::Relaxed);
+        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        match word {
+            "/exit" | "/quit" => return,
+            "/help" => ui.say(HELP),
+            "/clear" => {
+                agent.clear();
+                ui.say("Started a new conversation.");
+            }
+            "/context" => show_usage(agent, ui),
+            "/model" => {
+                let chosen = match rest.trim() {
+                    "" => choose_model(agent.client(), ui),
+                    name => check_model(agent.client(), name).map(|()| name.to_string()),
+                };
+                match chosen {
+                    Ok(model) => {
+                        ui.say(&format!("Using {model}."));
+                        agent.set_model(model);
+                    }
+                    Err(e) => ui.notice(&e),
+                }
+            }
+            // A path such as /etc/hosts may start a normal message.
+            w if w.starts_with('/') && !w[1..].contains('/') => ui.notice(&format!("Unknown command {w}.\n{HELP}")),
+            _ => {
+                match agent.turn(line, ui) {
+                    Ok(_) => {}
+                    Err(e @ (Error::NotRunning(_) | Error::Lost(_))) => {
+                        ui.notice(&format!("{e}\nYour conversation is kept. Say \"continue\" to try again."));
+                    }
+                    Err(e) => ui.notice(&e.to_string()),
+                }
+                show_usage(agent, ui);
+            }
+        }
+    }
+}
+
+fn show_usage(agent: &Agent, ui: &mut Terminal) {
+    let (used, limit) = agent.usage();
+    ui.tool(&format!("[about {:.1}K of {:.1}K context used]", used as f64 / 1000.0, limit as f64 / 1000.0));
+}
+
+/// Installed models that run here and can call tools.
+fn usable_models(client: &Client) -> Result<Vec<String>, String> {
+    let mut usable = Vec::new();
+    for name in client.models().map_err(|e| e.to_string())? {
+        if client.show(&name).is_ok_and(|m| m.tools && !m.cloud) {
+            usable.push(name);
+        }
+    }
+    Ok(usable)
+}
+
+fn installed(client: &Client) -> String {
+    match usable_models(client) {
+        Ok(models) if !models.is_empty() => format!("Models you can use: {}", models.join(", ")),
+        _ => "No usable model is installed. While online, get one with `ollama pull <model>`; \
+              it must support tools."
+            .into(),
+    }
+}
+
+fn check_model(client: &Client, model: &str) -> Result<(), String> {
+    match client.show(model) {
+        Ok(m) if m.cloud => Err(format!(
+            "{model} runs on Ollama's servers, not on this machine, so it would send your code away.\n{}",
+            installed(client)
+        )),
+        Ok(m) if !m.tools => Err(format!("{model} does not support tools.\n{}", installed(client))),
+        Ok(_) => Ok(()),
+        Err(Error::Api(e)) => Err(format!("{e}\n{}", installed(client))),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn choose_model(client: &Client, ui: &mut Terminal) -> Result<String, String> {
+    let models = usable_models(client)?;
+    match &models[..] {
+        [] => return Err(installed(client)),
+        [only] => return Ok(only.clone()),
+        _ => {}
+    }
+    ui.say("Which model do you want to use?");
+    for (i, m) in models.iter().enumerate() {
+        ui.say(&format!("  {}. {m}", i + 1));
+    }
+    loop {
+        match ui.input("Number: ") {
+            Input::Line(l) => {
+                if let Some(m) = l.trim().parse::<usize>().ok().and_then(|n| models.get(n.wrapping_sub(1))) {
+                    return Ok(m.clone());
+                }
+            }
+            _ => return Err("No model chosen. Pick one with --model <name>.".into()),
+        }
+    }
+}

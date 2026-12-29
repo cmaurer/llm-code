@@ -1,0 +1,86 @@
+mod common;
+
+use std::fs;
+use std::net::TcpListener;
+use std::process::{Command, Output};
+
+use common::*;
+use serde_json::json;
+
+fn run(dir: &tempfile::TempDir, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let project = dir.path().join("p");
+    fs::create_dir_all(&project).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_llm-code"))
+        .args(args)
+        .envs(env.iter().copied())
+        .env("HOME", dir.path())
+        .current_dir(project)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out, err)
+}
+
+fn script() -> Vec<Script> {
+    vec![call("write_file", json!({"path": "new.txt", "content": "hi\n"})), text("Finished.")]
+}
+
+#[test]
+fn single_task_needs_yes_to_change_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("p/new.txt");
+    let fake = serve(script());
+    let (out, err) = run(&dir, &["-p", "x", "-m", "tiny:1b", "--url", &fake.url], &[]);
+    assert!(out.status.success() && err.contains("Refused") && !made.exists(), "{err}");
+    let fake = serve(script());
+    let (out, err) = run(&dir, &["-p", "x", "-m", "tiny:1b", "--url", &fake.url, "--yes"], &[]);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Finished.\n");
+    assert_eq!(fs::read_to_string(made).unwrap(), "hi\n");
+}
+
+#[test]
+fn connects_only_to_the_configured_address() {
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{}", trap.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let fake = serve(vec![text("ok")]);
+    let names = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+    let env: Vec<_> = names.iter().map(|n| (*n, proxy.as_str())).collect();
+    let (out, err) = run(&dir, &["-p", "x", "-m", "tiny:1b", "--url", &fake.url], &env);
+    assert!(out.status.success(), "{err}");
+    assert!(trap.accept().is_err(), "something connected to the proxy");
+    // And only one file is able to open connections at all.
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(path.ends_with("http.rs") || !text.contains("std::net"), "{path:?}");
+    }
+}
+
+#[test]
+fn first_run_picks_the_only_usable_model_and_saves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = serve(vec![text("ok")]);
+    let (out, err) = run(&dir, &["-p", "x", "--url", &fake.url], &[]);
+    assert!(out.status.success(), "{err}");
+    let saved = fs::read_to_string(dir.path().join(".config/llm-code/config.toml")).unwrap();
+    assert_eq!(saved, "model = \"tiny:1b\"\n");
+}
+
+#[test]
+fn problems_are_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = serve(vec![]);
+    let fails = |args: &[&str], want: &str| {
+        let (out, err) = run(&dir, args, &[]);
+        assert!(!out.status.success() && err.contains(want), "{args:?}: {err}");
+    };
+    fails(&["-p", "x", "-m", "a", "--url", "http://127.0.0.1:1"], "ollama serve");
+    fails(&["-p", "x", "-m", "far", "--url", &fake.url], "runs on Ollama's servers");
+    fails(&["-p", "x", "-m", "notools:1b", "--url", &fake.url], "Models you can use: tiny:1b");
+    fails(&["-p", "x", "-m", "gone", "--url", &fake.url], "not found");
+    fails(&["--context", "abc"], "not a whole number");
+    fails(&["--wat"], "Unknown option");
+}
