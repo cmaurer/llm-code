@@ -1,8 +1,9 @@
 mod common;
 
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use common::*;
 use serde_json::json;
@@ -133,4 +134,64 @@ fn settings_reach_ollama() {
 
     run(&dir, &["-p", "hi", "-m", "cool:1b", "--url", &fake.url], &[]);
     assert!(sent(3)["options"].get("temperature").is_none()); // its own is low enough
+}
+
+fn run_piped(dir: &tempfile::TempDir, args: &[&str], input: &[u8]) -> (Output, String) {
+    let project = dir.path().join("p");
+    fs::create_dir_all(&project).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_llm-code"))
+        .args(args)
+        .env("HOME", dir.path())
+        .current_dir(project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out, err)
+}
+
+#[test]
+fn piped_text_goes_with_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("p")).unwrap();
+    fs::write(dir.path().join("p/a.txt"), "x").unwrap();
+    let fake = serve(vec![text("ok"), text("ok"), text("ok")]);
+    let sent = |n: usize| fake.chats.lock().unwrap()[n]["messages"].as_array().unwrap().clone();
+
+    let (out, err) = run_piped(&dir, &["-p", "-m", "tiny:1b", "--url", &fake.url, "review"], b"see @a.txt\n");
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        sent(0)[1]["content"],
+        "review\n\nThis is about the following text, which is complete:\n<input>\nsee @a.txt\n</input>"
+    );
+    assert_eq!(sent(0).len(), 2); // the mention was not typed by the user
+
+    // Without a task, and even without -p, the text is the task.
+    let (out, err) = run_piped(&dir, &["-m", "tiny:1b", "--url", &fake.url], b"explain it\n");
+    assert!(out.status.success(), "{err}");
+    assert_eq!(sent(1)[1]["content"], "explain it");
+
+    let (out, err) = run_piped(&dir, &["-p", "sum up", "-m", "tiny:1b", "--url", &fake.url], &b"word ".repeat(100_000));
+    assert!(out.status.success() && err.contains("middle part was left out"), "{err}");
+    let size = sent(2)[1]["content"].as_str().unwrap().len();
+    assert!((10_000..13_000).contains(&size), "{size}");
+
+    let (out, err) = run_piped(&dir, &["-p", "-m", "tiny:1b", "--url", &fake.url], b" \n");
+    assert!(!out.status.success() && err.contains("task is empty"), "{err}");
+}
+
+#[test]
+fn accept_edits_still_refuses_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = script();
+    script.insert(1, call("run_command", json!({"command": "touch ran"})));
+    let fake = serve(script);
+    let args = ["-p", "--permission-mode", "acceptEdits", "-m", "tiny:1b", "--url", &fake.url, "do it"];
+    let (out, err) = run(&dir, &args, &[]);
+    assert!(out.status.success() && err.contains("Refused"), "{err}");
+    assert!(dir.path().join("p/new.txt").exists() && !dir.path().join("p/ran").exists());
 }

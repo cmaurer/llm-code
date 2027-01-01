@@ -22,11 +22,20 @@ Ready-made binaries for macOS and Linux are attached to each
     cd your-project
     llm-code
 
-    llm-code -c                      # continue the last conversation here
+    llm-code "fix the failing test"    # start the chat with a task
+    llm-code -c                        # continue the last conversation here
     llm-code -p "explain src/main.rs"  # one task, then exit
-    llm-code --help                  # all options
+    git diff | llm-code -p "review this"
+    llm-code --help                    # all options
 
-With `-p`, edits and commands are refused unless you add `--yes`.
+With `-p`, edits and commands are refused unless you allow them:
+
+- `--permission-mode acceptEdits` allows edits but not commands. In a chat,
+  commands still ask.
+- `--yes` allows both. Only use it where nothing important can break.
+
+Names follow Claude Code where the meaning is the same, so
+`--dangerously-skip-permissions` works like `--yes`, for example.
 
 In the chat:
 
@@ -41,10 +50,12 @@ In the chat:
   Your requests, the edited files and the latest exchange are kept. Say what
   matters most with, for example, `/compact the parser bug`.
 - `/think off` makes the model answer without thinking first, which is faster.
-- `/info` shows the settings in use, such as the model, context and thinking, and
+- `/status` shows the settings in use, such as the model, context and thinking, and
   where each one comes from.
-- `/model`, `/clear`, `/context`, `/help` and `/exit` do what they say.
-- Ctrl-C stops the current reply or command.
+- `/model` switches the model and makes it your default. Use `--model` to switch
+  for one run only.
+- `/clear`, `/context`, `/help` and `/exit` do what they say.
+- Ctrl-C stops the current reply or command. Press it twice to exit.
 
 ## Your own commands
 

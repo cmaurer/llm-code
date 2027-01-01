@@ -168,19 +168,30 @@ impl Agent {
 
     /// Handles one message from the user.
     pub fn turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<End, Error> {
+        self.turn_with(input, "", ui)
+    }
+
+    /// Like `turn`, with text that belongs to the message but was not typed by
+    /// the user. File mentions in it are not followed.
+    pub fn turn_with(&mut self, typed: &str, piped: &str, ui: &mut dyn Ui) -> Result<End, Error> {
         self.trim_noted = false;
         // Clearing makes Ollama read everything after it again, so it is done only
         // between requests, and only when it frees a good part of the context.
         self.clear_superseded(self.limit / 8);
         self.toolbox.next_request();
+        let input = if piped.is_empty() {
+            typed.to_string()
+        } else {
+            format!("{typed}\n\nThis is about the following text, which is complete:\n<input>\n{piped}\n</input>")
+        };
         let input = if self.undone.is_empty() {
-            input.to_string()
+            input
         } else {
             let files = std::mem::take(&mut self.undone).join(", ");
             format!("(I undid your last edits to these files: {files}. Read them again before editing.)\n\n{input}")
         };
         self.push(Message::user(&input), ui);
-        self.attach(&input, ui);
+        self.attach(typed, ui);
         let mut steps = 0;
         let mut last: Option<ToolCall> = None;
         let mut repeats = 0;

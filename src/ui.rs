@@ -8,6 +8,7 @@ use rustyline::{CompletionType, Config, Editor};
 use similar::TextDiff;
 
 use crate::agent::{Approval, Ui};
+use crate::args::Permissions;
 use crate::complete::Completion;
 use crate::text::{clean, safe, visible};
 use crate::tools::Pending;
@@ -30,8 +31,7 @@ pub enum Input {
 pub struct Terminal {
     /// `None` when running a single task, where nobody is asked anything.
     editor: Option<Editor<Completion, DefaultHistory>>,
-    /// Approve everything (`--yes`).
-    yes: bool,
+    permissions: Permissions,
     color: bool,
     /// The temporary status line on screen, empty if none.
     status: &'static str,
@@ -39,16 +39,16 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn interactive(yes: bool, completion: Completion) -> Result<Self, String> {
+    pub fn interactive(permissions: Permissions, completion: Completion) -> Result<Self, String> {
         let config = Config::builder().completion_type(CompletionType::List).build();
         let mut editor = Editor::with_config(config).map_err(|e| format!("Could not set up the terminal: {e}"))?;
         editor.set_helper(Some(completion));
-        Ok(Self { editor: Some(editor), ..Self::single_task(yes) })
+        Ok(Self { editor: Some(editor), ..Self::single_task(permissions) })
     }
 
-    pub fn single_task(yes: bool) -> Self {
+    pub fn single_task(permissions: Permissions) -> Self {
         let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
-        Self { editor: None, yes, color, status: "", line_open: false }
+        Self { editor: None, permissions, color, status: "", line_open: false }
     }
 
     pub fn input(&mut self, prompt: &str) -> Input {
@@ -162,11 +162,15 @@ impl Ui for Terminal {
     }
 
     fn approve(&mut self, change: &Pending) -> Approval {
-        if self.yes {
-            return Approval::Yes;
+        match (self.permissions, change) {
+            (Permissions::All, _) | (Permissions::Edits, Pending::Write { .. }) => return Approval::Yes,
+            _ => {}
         }
         if self.editor.is_none() {
-            self.notice("  Refused: running a single task without --yes.");
+            self.notice(match change {
+                Pending::Write { .. } => "  Refused: running a single task without --yes or acceptEdits.",
+                Pending::Run { .. } => "  Refused: running a single task without --yes.",
+            });
             return Approval::No;
         }
         let (question, always) = match change {

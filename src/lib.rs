@@ -1,6 +1,7 @@
 //! An offline coding agent for the terminal, driven by local Ollama models.
 
 pub mod agent;
+pub mod args;
 pub mod command;
 pub mod commands;
 pub mod compact;
@@ -14,6 +15,7 @@ pub mod info;
 pub mod mentions;
 pub mod message;
 pub mod ollama;
+pub mod piped;
 pub mod request;
 pub mod scope;
 pub mod session;

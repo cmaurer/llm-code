@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 pub const PROJECT_FOLDER: &str = ".llm-code/commands";
-pub const BUILT_IN: [&str; 10] =
-    ["model", "info", "think", "undo", "compact", "clear", "context", "help", "exit", "quit"];
+pub const BUILT_IN: [&str; 13] =
+    ["model", "status", "info", "new", "reset", "think", "undo", "compact", "clear", "context", "help", "exit", "quit"];
 const MAX_SIZE: u64 = 64 * 1024;
 
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(ARGUMENTS|[1-9])\b").unwrap());
