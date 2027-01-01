@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.0](https://github.com/cmaurer/llm-code/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* add /info to show the settings in use ([#19](https://github.com/cmaurer/llm-code/issues/19)) ([2df31f2](https://github.com/cmaurer/llm-code/commit/2df31f29fb4da8bd053897aeaf80d25614a6b901f6185f8582cbf0c539b1d608))
+* add /resume, /diff, /init and options for scripts ([#22](https://github.com/cmaurer/llm-code/issues/22)) ([2af5683](https://github.com/cmaurer/llm-code/commit/2af5683780ed32e124bfb0e5596966acdac4bf2bf90093ee8a4c5447339829d4))
+* use Claude Code's names for commands and options ([#21](https://github.com/cmaurer/llm-code/issues/21)) ([fba2ac7](https://github.com/cmaurer/llm-code/commit/fba2ac7d6157e3f1662e4ade767e1afa84a9fb967db94e50d3f4ac0608d16023))
+
 ## [0.5.0](https://github.com/cmaurer/llm-code/compare/v0.4.0...v0.5.0) (2026-12-29)
 
 
