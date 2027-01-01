@@ -46,8 +46,8 @@ In the chat:
 
 - `@src/main.rs` includes that file in your message, so the model does not have
   to look for it. Tab completes the path. Use `@"my file.md"` for spaces.
-- `!cargo test` runs a command yourself, without asking, and shows the model the
-  result with your next message.
+- `!cargo test` runs a command yourself, without asking, and the model responds to
+  the result. Press Ctrl-C to stop the response, or turn it off in the settings.
 - `/diff` shows what changed since the last Git commit.
 - `/undo` reverses the file edits of the last request that made any. Repeat it to
   go further back, until you exit. It does not reverse what commands did, and it
@@ -57,7 +57,7 @@ In the chat:
   matters most with, for example, `/compact the parser bug`.
 - `/think off` makes the model answer without thinking first, which is faster.
 - `/resume` lists earlier conversations in this folder to continue one of them.
-- `/init` lets the model write an `AGENTS.md` that describes your project, for use
+- `/init` lets the model write a `CLAUDE.md` that describes your project, for use
   in every later conversation. Check it, and add your own rules.
 - `/status` shows the settings in use, such as the model, context and thinking, and
   where each one comes from.
@@ -68,10 +68,14 @@ In the chat:
 
 ## Your own commands
 
-Save a prompt you use often as a Markdown file, and run it by name:
+Save a prompt you use often as a Markdown file, and run it by name. Your Claude
+Code commands and skills work here too:
 
-- `.llm-code/commands/review.md` in a project, to share it with the project
-- `~/.config/llm-code/commands/review.md`, to have it everywhere
+| | In a project | Everywhere |
+|---|---|---|
+| Commands | `.claude/commands/review.md` | `~/.claude/commands/review.md` |
+| Skills | `.claude/skills/review/SKILL.md` | `~/.claude/skills/review/SKILL.md` |
+| Only for `llm-code` | `.llm-code/commands/review.md` | `~/.config/llm-code/commands/review.md` |
 
 For example:
 
@@ -79,17 +83,32 @@ For example:
     description: Review one file for bugs
     argument-hint: [file]
     ---
-    Read $1. List up to 5 likely bugs, each with its line number and a
+    Read $0. List up to 5 likely bugs, each with its line number and a
     one-sentence reason. Do not change any files.
 
 Then type `/review src/main.rs`, or run `llm-code -p "/review src/main.rs"`.
 
-`$ARGUMENTS` stands for everything after the name, and `$1` to `$9` for single
-words or "quoted parts". Both header lines are optional. If a project and a
-personal command share a name, the project's is used. `/help` lists them all.
+`$ARGUMENTS` stands for everything after the name, `$0` for the first word or
+"quoted part", `$1` for the second, and so on. The header is optional. `/help`
+lists all commands.
 
-Simple Claude Code commands can be copied over as they are, including ones that
-name files with `@`. Running shell commands with `` !`...` `` is not supported.
+If two share a name, a skill is used before a command, and a personal one before
+the project's. The folders only for `llm-code` come before all of these, so you can
+keep a shorter version for small models there.
+
+Differences from Claude Code:
+
+- You run skills by name. The model does not choose them by itself.
+- Many skills are too long for a small model. You are told when one takes more
+  than half of the context.
+- Commands that insert the output of a shell command with `` !`...` `` are refused.
+- Header settings that change the model or allow tools are ignored, so edits and
+  commands still ask.
+- Your own command cannot replace a built-in one.
+
+**Changed in 0.7:** `$1` used to be the first word and is now the second, as in
+Claude Code. Change `$1` to `$0`, `$2` to `$1` and so on in your own commands.
+Until then, a command with `$1` but no `$0` is skipped and `/help` says why.
 
 ## Settings
 
@@ -101,6 +120,7 @@ name files with `@`. Running shell commands with `` !`...` `` is not supported.
     context = 8192          # tokens; more uses more memory and is slower
     think = false           # true, false, or a level the model has, such as "high"
     keep_alive = "30m"      # how long the model stays in memory; -1 for always
+    respond_to_bash_commands = true   # false: only show the model what !command printed
 
     [options]               # how the model picks its words
     temperature = 0.2
@@ -130,8 +150,25 @@ The context is how much the model can keep in mind at once, including the files
 it reads. If you are told its memory is full, ask about fewer files at a time or
 raise `context`. `lfm3:1.7b` handles 16384 well on an 8 GB Mac.
 
-Put project-specific instructions in `AGENTS.md` (or `CLAUDE.md`). Keep them
-short: about the first 3,500 characters are used.
+## Instructions for the model
+
+Put instructions for a project in `CLAUDE.md`. The same files as in Claude Code are
+used, from general to specific:
+
+- `~/.claude/CLAUDE.md`, for all your projects
+- `CLAUDE.md` or `.claude/CLAUDE.md` in the project and the folders above it
+- `CLAUDE.local.md` next to them, for what you do not want to share
+- `AGENTS.md`, if there is no `CLAUDE.md` or `CLAUDE.local.md` in any of these folders
+
+A file can include another with `@docs/style.md`. A project's files can only include
+files from their own folder. `.claude/rules` and `CLAUDE.md` files in subfolders are
+not used.
+
+Keep them short: about 3,500 characters are used in total, and the files closest to
+the project come first. You are told if something is left out. `/status` shows which
+files are in use.
+
+## Data
 
 Conversations are saved in `~/.local/share/llm-code/sessions/`.
 

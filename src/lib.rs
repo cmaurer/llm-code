@@ -14,6 +14,7 @@ pub mod edit;
 pub mod http;
 pub mod info;
 pub mod init;
+pub mod instructions;
 pub mod mentions;
 pub mod message;
 pub mod ollama;

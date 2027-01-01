@@ -25,6 +25,8 @@ pub struct Config {
     pub ollama_url: String,
     /// Seconds before a command is stopped.
     pub command_timeout: u64,
+    /// Whether the model answers after a command the user ran with `!`.
+    pub respond_to_bash_commands: bool,
     // The same settings as `ModelConfig`, for all models. Serde cannot reject
     // unknown names together with `flatten`, so they are repeated here.
     context: Option<usize>,
@@ -163,6 +165,7 @@ impl Default for Config {
             model: None,
             ollama_url: "http://localhost:11434".into(),
             command_timeout: 120,
+            respond_to_bash_commands: true,
             context: None,
             think: None,
             keep_alive: None,

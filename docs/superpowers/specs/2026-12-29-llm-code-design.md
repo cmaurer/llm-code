@@ -149,9 +149,11 @@ Handling for small models:
 
 ## Project instructions, sessions, config
 
-- `AGENTS.md` in the project root is added to the system prompt; `CLAUDE.md` is
-  used if there is no `AGENTS.md` **(call)**. It is truncated with a warning
-  beyond ~1,000 tokens.
+- Claude Code is the interface: a feature that exists here uses its names, files
+  and behavior. Features may be left out. Changed 2027-01-01.
+- `CLAUDE.md` files are added to the system prompt, found as in Claude Code, with
+  `AGENTS.md` used where there are none. They are truncated with a warning beyond
+  ~1,000 tokens in total, keeping those closest to the project.
 - Sessions are saved as JSON Lines under `~/.local/share/llm-code/sessions/`,
   readable only by the user. `llm-code --continue` resumes the latest one for the
   current folder.

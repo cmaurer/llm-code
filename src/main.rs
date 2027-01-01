@@ -13,6 +13,7 @@ use llm_code::config::{self, Config, Settings, Think};
 use llm_code::diff;
 use llm_code::http::Address;
 use llm_code::info;
+use llm_code::instructions;
 use llm_code::ollama::{Client, Error};
 use llm_code::piped;
 use llm_code::session;
@@ -60,14 +61,14 @@ const MAX_DIFF_LINES: usize = 400;
 
 const HELP: &str = "\
 @path           include a file in your message (Tab completes it)
-!command        run a command yourself and show the model the result
+!command        run a command yourself and let the model respond to the result
 /diff           show what changed since the last Git commit
 /undo           reverse the file edits of the last request that made any
 /model [name]   switch model, also for the next time
 /think [on|off] let the model think first or not, until you exit
 /compact [note] shorten the conversation to a summary; the note says what matters
 /resume [n]     continue an earlier conversation
-/init           let the model write an AGENTS.md with instructions for this project
+/init           let the model write a CLAUDE.md with instructions for this project
 /clear          start a new conversation (also /new)
 /status         show the settings in use and where they come from
 /context        show how full the model's memory is
@@ -132,12 +133,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
     // SAFETY: the handler only stores to an atomic.
     unsafe { libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t) };
 
-    let personal = home.join(".config/llm-code/commands");
     let client = Client::new(Address::parse(&config.ollama_url)?, &INTERRUPT);
     let mut ui = if single {
         Terminal::single_task(args.permissions)
     } else {
-        let completion = Completion { project: project.clone(), personal: personal.clone() };
+        let completion = Completion { project: project.clone(), home: home.clone() };
         Terminal::interactive(args.permissions, completion)?
     };
     ui.quiet = args.json;
@@ -176,6 +176,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         settings,
         command_timeout: Duration::from_secs(config.command_timeout),
         project: project.clone(),
+        home: home.clone(),
         sessions: home.join(".local/share/llm-code/sessions"),
         extra_prompt: args.extra_prompt,
         step_limit: args.max_turns.unwrap_or(STEP_LIMIT),
@@ -200,7 +201,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
             return Err("The task is empty.".into());
         }
         let task = match commands::split(&task) {
-            Some((name, arguments)) => Commands::load(&project, &personal).prompt(name, arguments)?,
+            Some((name, arguments)) => {
+                let prompt = Commands::load(&project, &home).prompt(name, arguments)?;
+                check_size(&prompt, name, &agent, &mut ui);
+                prompt
+            }
             None => task,
         };
         let started = Instant::now();
@@ -220,7 +225,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         }
         return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    let setup = Setup { project: &project, home: &home, personal: &personal, permissions: args.permissions };
+    let setup = Setup { project: &project, home: &home, permissions: args.permissions };
     chat(&mut agent, &mut ui, &mut config, setup, args.task);
     Ok(ExitCode::SUCCESS)
 }
@@ -230,13 +235,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
 struct Setup<'a> {
     project: &'a Path,
     home: &'a Path,
-    /// The folder with the user's own commands.
-    personal: &'a Path,
     permissions: Permissions,
 }
 
 fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup, mut task: Option<String>) {
-    let Setup { project, home, personal, permissions } = setup;
+    let Setup { project, home, permissions } = setup;
     let folder = match project.strip_prefix(home) {
         Ok(rest) => PathBuf::from("~").join(rest),
         Err(_) => project.to_path_buf(),
@@ -275,9 +278,14 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
         if let Some(command) = line.strip_prefix('!') {
             match command.trim() {
                 "" => ui.notice("Type a command after the !, such as !git status."),
-                command => match agent.shell(command, ui) {
+                command => match agent.shell(command, config.respond_to_bash_commands, ui) {
                     Ok(output) => {
                         ui.output(&output);
+                        // After Ctrl-C, the user wants to go on with something else.
+                        if config.respond_to_bash_commands && !INTERRUPT.load(Ordering::Relaxed) {
+                            let end = agent.respond(ui);
+                            report(end, ui);
+                        }
                         show_usage(agent, ui);
                     }
                     Err(e) => ui.notice(&e),
@@ -294,7 +302,7 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
             "/exit" | "/quit" => return,
             "/help" => {
                 ui.say(HELP);
-                let commands = Commands::load(project, personal);
+                let commands = Commands::load(project, home);
                 if !commands.list.is_empty() {
                     ui.say(&format!("\nYour commands:\n{}", visible(&commands.describe())));
                 }
@@ -341,11 +349,11 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
                     ui.notice(&e);
                 }
             }
-            "/init" => match ["AGENTS.md", "CLAUDE.md"].iter().find(|f| project.join(f).exists()) {
+            "/init" => match instructions::existing(project) {
                 Some(file) => ui.notice(&format!("This project already has {file}. Ask for changes to it instead.")),
                 None => match agent.init(ui) {
                     Ok(true) => {
-                        ui.say("AGENTS.md is used from the next start. Check it, and add your own rules, such as how you want code written.")
+                        ui.say("CLAUDE.md is used from the next start. Check it, and add your own rules, such as how you want code written.")
                     }
                     Ok(false) => {}
                     Err(Error::Interrupted) => ui.notice("Stopped."),
@@ -378,8 +386,11 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
             _ => {
                 // Read each time, so an edited command works right away.
                 let message = match commands::split(line) {
-                    Some((name, arguments)) => match Commands::load(project, personal).prompt(name, arguments) {
-                        Ok(prompt) => prompt,
+                    Some((name, arguments)) => match Commands::load(project, home).prompt(name, arguments) {
+                        Ok(prompt) => {
+                            check_size(&prompt, name, agent, ui);
+                            prompt
+                        }
                         Err(e) => {
                             ui.notice(&format!("{e}\nSee /help for all commands."));
                             continue;
@@ -387,16 +398,34 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
                     },
                     None => line.to_string(),
                 };
-                match agent.turn(&message, ui) {
-                    Ok(_) => {}
-                    Err(e @ (Error::NotRunning(_) | Error::Lost(_))) => {
-                        ui.notice(&format!("{e}\nYour conversation is kept. Say \"continue\" to try again."));
-                    }
-                    Err(e) => ui.notice(&e.to_string()),
-                }
+                let end = agent.turn(&message, ui);
+                report(end, ui);
                 show_usage(agent, ui);
             }
         }
+    }
+}
+
+fn report(end: Result<End, Error>, ui: &mut Terminal) {
+    match end {
+        Ok(_) => {}
+        Err(e @ (Error::NotRunning(_) | Error::Lost(_))) => {
+            ui.notice(&format!("{e}\nYour conversation is kept. Say \"continue\" to try again."));
+        }
+        Err(e) => ui.notice(&e.to_string()),
+    }
+}
+
+/// Warns about a command that is too long for the model. Many skills are
+/// written for models with far more context.
+fn check_size(prompt: &str, name: &str, agent: &Agent, ui: &mut Terminal) {
+    let (tokens, limit) = (prompt.len() / 4, agent.usage().1);
+    if tokens > limit / 2 {
+        ui.notice(&format!(
+            "/{name} is long: about {:.1}K tokens of the {:.1}K the model can hold. It may not follow all of it.",
+            tokens as f64 / 1000.0,
+            limit as f64 / 1000.0
+        ));
     }
 }
 
@@ -461,6 +490,8 @@ fn show_status(agent: &Agent, ui: &mut Terminal, config: &Config, setup: Setup) 
     add("approvals", approvals);
     add("command_timeout", format!("{} seconds", config.command_timeout));
     add("ollama_url", config.ollama_url.clone());
+    let instructions = if agent.instructions.is_empty() { "none".into() } else { agent.instructions.join(", ") };
+    add("instructions", instructions);
     add("project", project.display().to_string());
     add("settings file", format!("{}{missing}", file.display()));
     add("version", env!("CARGO_PKG_VERSION").into());
