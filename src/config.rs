@@ -268,16 +268,41 @@ impl ModelConfig {
     }
 }
 
-/// Records the chosen model in a config that has none, keeping the rest as is.
+/// The line that sets the model, up to its value, and what follows the value.
+static MODEL_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(\s*model\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')(.*)$"#).unwrap());
+
+/// Makes `model` the default, keeping the rest of the file as it is.
 pub fn save_model(path: &Path, model: &str) -> io::Result<()> {
     let old = match fs::read_to_string(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         old => old.unwrap_or_default(),
     };
+    let value = toml::Value::from(model).to_string();
+    let mut found = false;
+    let mut top = true;
+    let mut lines = Vec::new();
+    for line in old.split('\n') {
+        // Settings below the first [section] belong to that section.
+        top &= !line.trim_start().starts_with('[');
+        match MODEL_LINE.captures(line) {
+            Some(c) if top && !found => {
+                found = true;
+                lines.push(format!("{}{value}{}", &c[1], &c[2]));
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    let new = if found { lines.join("\n") } else { format!("model = {value}\n{old}") };
+    // Never leave a file behind that says something else, or cannot be read.
+    let want = toml::from_str::<Config>(&old).map(|c| Config { model: Some(model.into()), ..c });
+    if want.is_err() || toml::from_str(&new) != want {
+        return Err(io::Error::other(format!("please change the model in {} yourself", path.display())));
+    }
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::write(path, format!("model = {}\n{old}", toml::Value::from(model)))
+    fs::write(path, new)
 }
 
 #[cfg(test)]
@@ -297,6 +322,26 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().contains("# mine"));
         fs::write(&path, "contxt = 1").unwrap();
         assert!(Config::load(&path).unwrap_err().contains("contxt"));
+    }
+
+    #[test]
+    fn saving_a_model_changes_only_that_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let save = |old: &str| {
+            fs::write(&path, old).unwrap();
+            let result = save_model(&path, "b:2");
+            (result.is_ok(), fs::read_to_string(&path).unwrap())
+        };
+        let section = "[models.\"a:1\"]\nthink = false\n";
+        let (ok, new) = save(&format!("# top\nmodel = \"a:1\"  # mine\ncontext = 4096\n{section}"));
+        assert!(ok);
+        assert_eq!(new, format!("# top\nmodel = \"b:2\"  # mine\ncontext = 4096\n{section}"));
+        assert_eq!(save(section), (true, format!("model = \"b:2\"\n{section}")));
+        // Unusual but valid, or broken: left alone.
+        for old in ["\"model\" = \"a:1\"\n", "contxt = 1\n"] {
+            assert_eq!(save(old), (false, old.to_string()));
+        }
     }
 
     const FULL: &str = r#"

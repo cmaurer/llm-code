@@ -4,12 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use llm_code::agent::{Agent, End, Options, Ui};
+use llm_code::args::{self, Permissions};
 use llm_code::commands::{self, Commands};
 use llm_code::complete::Completion;
 use llm_code::config::{self, Config, Settings, Think};
 use llm_code::http::Address;
 use llm_code::info;
 use llm_code::ollama::{Client, Error};
+use llm_code::piped;
 use llm_code::text::visible;
 use llm_code::ui::{Input, Terminal};
 
@@ -20,20 +22,26 @@ const CONFIG_FILE: &str = ".config/llm-code/config.toml";
 const USAGE: &str = "\
 llm-code: an offline coding agent powered by local Ollama models
 
-Usage: llm-code [options]        chat in the current folder
-       llm-code -p \"task\"        do one task and exit
+Usage: llm-code [options] [\"task\"]     chat in the current folder, starting with the task
+       llm-code -p [options] \"task\"    do one task and exit
+       command | llm-code -p \"task\"    do one task with the output of a command
 
 Options:
-  -p, --prompt <task>    Do one task. Edits and commands are refused without --yes
-  -y, --yes              Approve every edit and command without asking
+  -p, --print            Do one task and exit. Edits and commands are refused, unless allowed below
   -c, --continue         Continue the last conversation in this folder
-  -m, --model <name>     Model to use
-      --url <address>    Ollama address (default http://localhost:11434)
-      --context <n>      Context size in tokens (default 8192)
+  -m, --model <name>     Model to use this time
       --think <on|off>   Let the model think first, or a level it knows, such as high
+      --context <n>      Context size in tokens (default 8192)
+      --permission-mode <mode>
+                         default: ask before edits and commands
+                         acceptEdits: ask only before commands
+                         bypassPermissions: never ask
+  -y, --yes, --dangerously-skip-permissions
+                         The same as --permission-mode bypassPermissions
+      --url <address>    Ollama address (default http://localhost:11434)
       --timeout <s>      Seconds before a command is stopped (default 120)
   -h, --help             Show this help
-  -V, --version          Show the version
+  -v, --version          Show the version
 
 Settings file: ~/.config/llm-code/config.toml";
 
@@ -41,60 +49,15 @@ const HELP: &str = "\
 @path           include a file in your message (Tab completes it)
 !command        run a command yourself and show the model the result
 /undo           reverse the file edits of the last request that made any
-/model [name]   switch model until you exit
+/model [name]   switch model, also for the next time
 /think [on|off] let the model think first or not, until you exit
 /compact [note] shorten the conversation to a summary; the note says what matters
-/clear          start a new conversation
-/info           show the settings in use and where they come from
+/clear          start a new conversation (also /new)
+/status         show the settings in use and where they come from
 /context        show how full the model's memory is
 /help           show this help
-/exit           leave (or Ctrl-D)
+/exit           leave (or Ctrl-D, or Ctrl-C twice)
 Ctrl-C stops the current reply or command.";
-
-#[derive(Default)]
-struct Args {
-    prompt: Option<String>,
-    yes: bool,
-    resume: bool,
-    model: Option<String>,
-    url: Option<String>,
-    context: Option<usize>,
-    timeout: Option<u64>,
-    think: Option<Think>,
-}
-
-fn parse_args() -> Result<Option<Args>, String> {
-    let mut args = Args::default();
-    let mut list = std::env::args().skip(1);
-    while let Some(arg) = list.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (arg, None),
-        };
-        let mut value = || inline.clone().or_else(|| list.next()).ok_or(format!("{flag} needs a value."));
-        let number = |v: String| v.parse::<u64>().map_err(|_| format!("{v} is not a whole number."));
-        match flag.as_str() {
-            "-p" | "--prompt" => args.prompt = Some(value()?),
-            "-y" | "--yes" => args.yes = true,
-            "-c" | "--continue" => args.resume = true,
-            "-m" | "--model" => args.model = Some(value()?),
-            "--url" => args.url = Some(value()?),
-            "--context" => args.context = Some(number(value()?)? as usize),
-            "--think" => args.think = Some(Think::parse(&value()?)),
-            "--timeout" => args.timeout = Some(number(value()?)?),
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(None);
-            }
-            "-V" | "--version" => {
-                println!("llm-code {}", env!("CARGO_PKG_VERSION"));
-                return Ok(None);
-            }
-            _ => return Err(format!("Unknown option {flag}. See llm-code --help.")),
-        }
-    }
-    Ok(Some(args))
-}
 
 fn main() -> ExitCode {
     match run() {
@@ -111,7 +74,18 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let Some(args) = parse_args()? else { return Ok(ExitCode::SUCCESS) };
+    let args = args::parse(std::env::args().skip(1))?;
+    if args.help {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.version {
+        println!("llm-code {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    // Without a terminal to type in, there can only be one task.
+    let piped = piped::is_piped();
+    let single = args.print || piped;
     let home = std::env::home_dir().filter(|h| h.is_absolute()).ok_or("Could not find your home folder.")?;
     let config_path = home.join(CONFIG_FILE);
     let mut config = Config::load(&config_path)?;
@@ -131,12 +105,11 @@ fn run() -> Result<ExitCode, String> {
 
     let personal = home.join(".config/llm-code/commands");
     let client = Client::new(Address::parse(&config.ollama_url)?, &INTERRUPT);
-    let mut ui = match args.prompt {
-        Some(_) => Terminal::single_task(args.yes),
-        None => {
-            let completion = Completion { project: project.clone(), personal: personal.clone() };
-            Terminal::interactive(args.yes, completion)?
-        }
+    let mut ui = if single {
+        Terminal::single_task(args.permissions)
+    } else {
+        let completion = Completion { project: project.clone(), personal: personal.clone() };
+        Terminal::interactive(args.permissions, completion)?
     };
     let model = match config.model.clone() {
         Some(model) => {
@@ -152,6 +125,22 @@ fn run() -> Result<ExitCode, String> {
         }
     };
     let settings = settings_for(&client, &config, &model, &mut ui);
+    let mut input = String::new();
+    if piped {
+        // Three bytes make about one token. Half the context is left for the work.
+        let slow = || eprintln!("Waiting for piped text. Press Ctrl-C to stop.");
+        match piped::read(settings.context / 2 * 3, &INTERRUPT, slow)
+            .map_err(|e| format!("Could not read the piped text: {e}"))?
+        {
+            Some((text, shortened)) => {
+                input = text;
+                if shortened {
+                    ui.notice("The piped text is too long for the model, so its middle part was left out.");
+                }
+            }
+            None => return Err("Stopped.".into()),
+        }
+    }
     let options = Options {
         model,
         settings,
@@ -167,7 +156,12 @@ fn run() -> Result<ExitCode, String> {
             Err(e) => return Err(format!("Could not open the last conversation: {e}")),
         }
     }
-    if let Some(task) = args.prompt {
+    if single {
+        // Piped text alone is the task.
+        let task = match args.task {
+            Some(task) if !task.trim().is_empty() => task,
+            _ => std::mem::take(&mut input),
+        };
         if task.trim().is_empty() {
             return Err("The task is empty.".into());
         }
@@ -175,39 +169,55 @@ fn run() -> Result<ExitCode, String> {
             Some((name, arguments)) => Commands::load(&project, &personal).prompt(name, arguments)?,
             None => task,
         };
-        let end = agent.turn(&task, &mut ui).map_err(|e| e.to_string())?;
+        let end = agent.turn_with(&task, &input, &mut ui).map_err(|e| e.to_string())?;
         return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
-    chat(&mut agent, &mut ui, &mut config, &project, &home, &personal, args.yes);
+    let setup = Setup { project: &project, home: &home, personal: &personal, permissions: args.permissions };
+    chat(&mut agent, &mut ui, &mut config, setup, args.task);
     Ok(ExitCode::SUCCESS)
 }
 
-fn chat(
-    agent: &mut Agent,
-    ui: &mut Terminal,
-    config: &mut Config,
-    project: &Path,
-    home: &Path,
-    personal: &Path,
-    yes: bool,
-) {
+/// What stays the same for a whole chat.
+#[derive(Clone, Copy)]
+struct Setup<'a> {
+    project: &'a Path,
+    home: &'a Path,
+    /// The folder with the user's own commands.
+    personal: &'a Path,
+    permissions: Permissions,
+}
+
+fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup, mut task: Option<String>) {
+    let Setup { project, home, personal, permissions } = setup;
     let folder = match project.strip_prefix(home) {
         Ok(rest) => PathBuf::from("~").join(rest),
         Err(_) => project.to_path_buf(),
     };
     ui.say(&format!("llm-code · {} · {} · /help for commands", agent.model(), folder.display()));
-    if yes {
-        ui.notice("--yes is on: edits and commands run without asking.");
+    match permissions {
+        Permissions::Ask => {}
+        Permissions::Edits => ui.notice("Edits run without asking. Commands still ask."),
+        Permissions::All => ui.notice("Edits and commands run without asking."),
     }
+    let mut leaving = false;
     loop {
-        let line = match ui.input("\n> ") {
-            Input::Line(line) => line,
-            Input::Cancel => {
-                ui.notice("Press Ctrl-D to exit.");
-                continue;
+        let line = match task.take() {
+            Some(task) => {
+                ui.say(&format!("\n> {}", visible(&task)));
+                task
             }
-            Input::Exit => return,
+            None => match ui.input("\n> ") {
+                Input::Line(line) => line,
+                Input::Cancel if leaving => return,
+                Input::Cancel => {
+                    leaving = true;
+                    ui.notice("Press Ctrl-C again to exit.");
+                    continue;
+                }
+                Input::Exit => return,
+            },
         };
+        leaving = false;
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -272,11 +282,11 @@ fn chat(
                 let now = agent.settings().think.as_ref().map_or("the model's default".into(), Think::to_string);
                 ui.say(&format!("Thinking: {now}."));
             }
-            "/clear" => {
+            "/clear" | "/new" | "/reset" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
             }
-            "/info" => show_info(agent, ui, config, project, home, yes),
+            "/status" | "/info" => show_status(agent, ui, config, setup),
             "/context" => show_usage(agent, ui),
             "/model" => {
                 let chosen = match rest.trim() {
@@ -285,7 +295,10 @@ fn chat(
                 };
                 match chosen {
                     Ok(model) => {
-                        ui.say(&format!("Using {model}."));
+                        match config::save_model(&home.join(CONFIG_FILE), &model) {
+                            Ok(()) => ui.say(&format!("Using {model}, also for the next time.")),
+                            Err(e) => ui.notice(&format!("Using {model}, but it could not be saved: {e}")),
+                        }
                         let settings = settings_for(agent.client(), config, &model, ui);
                         agent.set_model(model, settings);
                     }
@@ -317,15 +330,21 @@ fn chat(
     }
 }
 
-fn show_info(agent: &Agent, ui: &mut Terminal, config: &Config, project: &Path, home: &Path, yes: bool) {
+fn show_status(agent: &Agent, ui: &mut Terminal, config: &Config, setup: Setup) {
+    let Setup { project, home, permissions, .. } = setup;
     let (used, limit) = agent.usage();
     let info = agent.client().show(agent.model()).ok();
     let mut rows = info::model_settings(config, agent.model(), agent.settings(), limit, info.as_ref());
     let approvals = match agent.approved() {
-        _ if yes => "edits and commands run without asking  (--yes)".into(),
+        _ if permissions == Permissions::All => "edits and commands run without asking  (chosen for this run)".into(),
+        (_, 0) if permissions == Permissions::Edits => "edits run without asking  (chosen for this run)".into(),
         (false, 0) => "asks before edits and commands".into(),
         (edits, commands) => {
-            let edits = if edits { "edits run without asking" } else { "asks before edits" };
+            let edits = if edits || permissions == Permissions::Edits {
+                "edits run without asking"
+            } else {
+                "asks before edits"
+            };
             format!("{edits}; {commands} commands always allowed until you exit")
         }
     };
