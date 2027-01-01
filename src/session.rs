@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use crate::message::Message;
 
 pub struct Session {
+    /// The name of its file, without the extension.
+    pub id: String,
     file: File,
 }
 
@@ -18,9 +20,10 @@ impl Session {
     pub fn create(folder: &Path, project: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
         let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let path = folder.join(format!("{millis:014}-{}.jsonl", std::process::id()));
+        let id = format!("{millis:014}-{}", std::process::id());
+        let path = folder.join(format!("{id}.jsonl"));
         let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(path)?;
-        let mut session = Self { file };
+        let mut session = Self { id, file };
         session.line(&json!({"project": project}))?;
         Ok(session)
     }
@@ -39,39 +42,101 @@ impl Session {
         self.file.write_all(format!("{value}\n").as_bytes())
     }
 
-    /// Reopens the newest conversation held in `project`.
+    /// Reopens the conversation that was used last in `project`.
     pub fn latest(folder: &Path, project: &Path) -> io::Result<Option<(Self, Vec<Message>)>> {
-        let mut files: Vec<PathBuf> = match fs::read_dir(folder) {
-            Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        files.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
-        files.sort();
-        for path in files.iter().rev() {
-            let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-            let mut lines = text.lines();
-            let header: Value = lines.next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or_default();
-            if header["project"] != json!(project) {
-                continue;
-            }
-            // A line cut short by a crash is skipped.
-            let mut messages = Vec::new();
-            for value in lines.filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-                if let Some(kept) = value.get("compacted") {
-                    messages = serde_json::from_value(kept.clone()).unwrap_or_default();
-                } else {
-                    messages.extend(serde_json::from_value::<Message>(value).ok());
-                }
-            }
-            let mut session = Self { file: OpenOptions::new().append(true).open(path)? };
-            if !text.ends_with('\n') {
-                session.file.write_all(b"\n")?;
-            }
-            return Ok(Some((session, complete(messages))));
+        match list(folder, project, 1)?.first() {
+            Some(saved) => Self::open(saved).map(Some),
+            None => Ok(None),
         }
-        Ok(None)
     }
+
+    pub fn open(saved: &Saved) -> io::Result<(Self, Vec<Message>)> {
+        let text = String::from_utf8_lossy(&fs::read(&saved.path)?).into_owned();
+        let mut messages = Vec::new();
+        // A line cut short by a crash is skipped.
+        for value in text.lines().skip(1).filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+            if let Some(kept) = value.get("compacted") {
+                messages = serde_json::from_value(kept.clone()).unwrap_or_default();
+            } else {
+                messages.extend(serde_json::from_value::<Message>(value).ok());
+            }
+        }
+        let mut session = Self { id: saved.id.clone(), file: OpenOptions::new().append(true).open(&saved.path)? };
+        if !text.ends_with('\n') {
+            session.file.write_all(b"\n")?;
+        }
+        Ok((session, complete(messages)))
+    }
+}
+
+/// A saved conversation that can be continued.
+#[derive(Debug, Clone)]
+pub struct Saved {
+    pub id: String,
+    /// What the user asked first.
+    pub first: String,
+    pub requests: usize,
+    pub used: SystemTime,
+    path: PathBuf,
+}
+
+/// The conversations held in `project`, last used first, at most `limit`.
+pub fn list(folder: &Path, project: &Path, limit: usize) -> io::Result<Vec<Saved>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    let mut found = Vec::new();
+    for (used, path) in files {
+        if found.len() == limit {
+            break;
+        }
+        let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+        let mut lines = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        if lines.next().unwrap_or_default()["project"] != json!(project) {
+            continue;
+        }
+        let asked: Vec<String> = lines
+            .filter(|m| m["role"] == "user" && m["content"] != crate::compact::OWN_COMMAND)
+            .filter_map(|m| m["content"].as_str().map(String::from))
+            .collect();
+        let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let first = asked.first().cloned().unwrap_or_default();
+        found.push(Saved { id, first, requests: asked.len(), used, path });
+    }
+    Ok(found)
+}
+
+/// One numbered line for each conversation.
+pub fn describe(list: &[Saved]) -> String {
+    let lines = list.iter().enumerate().map(|(i, s)| {
+        let seconds = s.used.elapsed().map_or(0, |d| d.as_secs());
+        let (n, unit) = match seconds {
+            0..60 => (0, ""),
+            60..3600 => (seconds / 60, "minute"),
+            3600..86_400 => (seconds / 3600, "hour"),
+            _ => (seconds / 86_400, "day"),
+        };
+        let many = |n: u64| if n == 1 { "" } else { "s" };
+        let when = if n == 0 { "just now".to_string() } else { format!("{n} {unit}{} ago", many(n)) };
+        let first = s.first.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (requests, s_) = (s.requests, many(s.requests as u64));
+        format!("{:3}. {}  ({when}, {requests} request{s_})", i + 1, crate::text::clip(&first, 60))
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Finds a conversation by its number in the list, or by its ID.
+pub fn find<'a>(list: &'a [Saved], wanted: &str) -> Option<&'a Saved> {
+    let by_number = wanted.parse::<usize>().ok().and_then(|n| list.get(n.wrapping_sub(1)));
+    by_number.or_else(|| list.iter().find(|s| s.id == wanted))
 }
 
 /// Answers tool calls that never got a result, as when the app was closed.
@@ -116,6 +181,29 @@ mod tests {
         assert_eq!(m, [Message::user("hi\nthere")]);
         s.append(&Message::assistant("yo", vec![])).unwrap();
         assert_eq!(Session::latest(&folder, Path::new("/a")).unwrap().unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn lists_conversations_last_used_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let add = |project: &str, text: &str| {
+            let mut s = Session::create(dir.path(), Path::new(project)).unwrap();
+            s.append(&Message::user(text)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            s
+        };
+        let mut old = add("/a", "old\n one");
+        add("/b", "other project");
+        add("/a", "new");
+        let all = || list(dir.path(), Path::new("/a"), 9).unwrap();
+        assert_eq!(all().iter().map(|s| s.first.as_str()).collect::<Vec<_>>(), ["new", "old\n one"]);
+        old.append(&Message::user("again")).unwrap();
+        let now = all();
+        assert!(describe(&now).starts_with("  1. old one  (just now, 2 requests)\n  2. new"), "{}", describe(&now));
+        assert_eq!(find(&now, "2").unwrap().first, "new");
+        assert_eq!(find(&now, &old.id).unwrap().requests, 2);
+        assert!(find(&now, "3").is_none() && find(&now, "0").is_none());
+        assert_eq!(Session::open(&now[0]).unwrap().1.len(), 2);
     }
 
     #[test]

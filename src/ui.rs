@@ -32,6 +32,8 @@ pub struct Terminal {
     /// `None` when running a single task, where nobody is asked anything.
     editor: Option<Editor<Completion, DefaultHistory>>,
     permissions: Permissions,
+    /// Keep the model's text off stdout, which then only gets the JSON result.
+    pub quiet: bool,
     color: bool,
     /// The temporary status line on screen, empty if none.
     status: &'static str,
@@ -48,7 +50,7 @@ impl Terminal {
 
     pub fn single_task(permissions: Permissions) -> Self {
         let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
-        Self { editor: None, permissions, color, status: "", line_open: false }
+        Self { editor: None, permissions, quiet: false, color, status: "", line_open: false }
     }
 
     pub fn input(&mut self, prompt: &str) -> Input {
@@ -73,6 +75,23 @@ impl Terminal {
     /// The full output of a command the user ran.
     pub fn output(&mut self, text: &str) {
         self.line(DIM, clean(text).trim_end());
+    }
+
+    /// Shows at most `max` lines of a diff in color.
+    pub fn diff(&mut self, text: &str, max: usize) {
+        for line in text.lines().take(max) {
+            let style = match line.as_bytes().first() {
+                Some(b'+') => GREEN,
+                Some(b'-') => RED,
+                Some(b'd') => BOLD,
+                _ => DIM,
+            };
+            self.line(style, &format!("  {}", visible(line)));
+        }
+        let left = text.lines().count().saturating_sub(max);
+        if left > 0 {
+            self.notice(&format!("{left} more lines. Use !git diff to see everything."));
+        }
     }
 
     fn paint(&self, style: &str, text: &str) -> String {
@@ -113,6 +132,9 @@ impl Ui for Terminal {
         // Skip blank lines before the answer starts.
         let text = if self.line_open { text } else { text.trim_start() };
         if !text.is_empty() {
+            if self.quiet {
+                return;
+            }
             print!("{}", safe(text));
             let _ = std::io::stdout().flush();
             self.line_open = true;
@@ -149,14 +171,7 @@ impl Ui for Terminal {
                 let verb = if before.is_some() { "edit" } else { "create" };
                 self.line(BOLD, &format!("\n  {verb} {}", visible(shown)));
                 let diff = TextDiff::from_lines(before.as_deref().unwrap_or(""), after.as_str());
-                for line in diff.unified_diff().context_radius(3).to_string().lines() {
-                    let style = match line.as_bytes().first() {
-                        Some(b'+') => GREEN,
-                        Some(b'-') => RED,
-                        _ => DIM,
-                    };
-                    self.line(style, &format!("  {}", visible(line)));
-                }
+                self.diff(&diff.unified_diff().context_radius(3).to_string(), usize::MAX);
             }
         }
     }
