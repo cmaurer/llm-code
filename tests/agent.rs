@@ -66,6 +66,8 @@ impl World {
             command_timeout: Duration::from_secs(5),
             project: self.dir.path().join("p").canonicalize().unwrap(),
             sessions: self.dir.path().join("s"),
+            extra_prompt: String::new(),
+            step_limit: 25,
         };
         Agent::new(Client::new(Address::parse(&self.fake.url).unwrap(), &NEVER), options, &NEVER, &mut self.ui)
     }
@@ -412,4 +414,20 @@ fn a_model_that_cannot_think_still_works() {
     assert!(w.ui.notices.contains("cannot think"));
     let chats = w.fake.chats.lock().unwrap();
     assert_eq!((&chats[0]["think"], chats[1].get("think")), (&json!(true), None));
+}
+
+#[test]
+fn init_writes_instructions_only_if_approved() {
+    let answer = || text("```markdown\n# Shop\nRun `make`.\n```");
+    let mut w = World::new(vec![answer(), answer(), text(" ")], &[Approval::No, Approval::Yes]);
+    let file = w.dir.path().join("p/AGENTS.md");
+    let mut a = w.agent();
+    let before = a.usage().0;
+    assert!(!a.init(&mut w.ui).unwrap() && !file.exists());
+    assert!(a.init(&mut w.ui).unwrap());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "# Shop\nRun `make`.\n");
+    assert_eq!(a.usage().0, before); // takes nothing from the conversation
+    assert!(w.fake.chats.lock().unwrap()[0]["messages"][1]["content"].as_str().unwrap().contains("a.txt"));
+    a.undo().unwrap();
+    assert!(!file.exists() && a.init(&mut w.ui).is_err());
 }

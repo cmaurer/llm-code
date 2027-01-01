@@ -1,18 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use llm_code::agent::{Agent, End, Options, Ui};
-use llm_code::args::{self, Permissions};
+use serde_json::json;
+
+use llm_code::agent::{Agent, End, Options, STEP_LIMIT, Ui};
+use llm_code::args::{self, Args, Permissions, Resume};
 use llm_code::commands::{self, Commands};
 use llm_code::complete::Completion;
 use llm_code::config::{self, Config, Settings, Think};
+use llm_code::diff;
 use llm_code::http::Address;
 use llm_code::info;
 use llm_code::ollama::{Client, Error};
 use llm_code::piped;
-use llm_code::text::visible;
+use llm_code::session;
+use llm_code::text::{clip, visible};
 use llm_code::ui::{Input, Terminal};
 
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -29,6 +33,7 @@ Usage: llm-code [options] [\"task\"]     chat in the current folder, starting wi
 Options:
   -p, --print            Do one task and exit. Edits and commands are refused, unless allowed below
   -c, --continue         Continue the last conversation in this folder
+  -r, --resume [n]       Choose an earlier conversation, or continue number n of the list
   -m, --model <name>     Model to use this time
       --think <on|off>   Let the model think first, or a level it knows, such as high
       --context <n>      Context size in tokens (default 8192)
@@ -38,6 +43,11 @@ Options:
                          bypassPermissions: never ask
   -y, --yes, --dangerously-skip-permissions
                          The same as --permission-mode bypassPermissions
+      --append-system-prompt <text>
+                         Add instructions for this run
+      --max-turns <n>    Stop after this many replies of the model (default 25; a chat asks)
+      --output-format <text|json>
+                         With -p, print only the answer or also details as JSON
       --url <address>    Ollama address (default http://localhost:11434)
       --timeout <s>      Seconds before a command is stopped (default 120)
   -h, --help             Show this help
@@ -45,13 +55,19 @@ Options:
 
 Settings file: ~/.config/llm-code/config.toml";
 
+const MAX_SESSIONS: usize = 15;
+const MAX_DIFF_LINES: usize = 400;
+
 const HELP: &str = "\
 @path           include a file in your message (Tab completes it)
 !command        run a command yourself and show the model the result
+/diff           show what changed since the last Git commit
 /undo           reverse the file edits of the last request that made any
 /model [name]   switch model, also for the next time
 /think [on|off] let the model think first or not, until you exit
 /compact [note] shorten the conversation to a summary; the note says what matters
+/resume [n]     continue an earlier conversation
+/init           let the model write an AGENTS.md with instructions for this project
 /clear          start a new conversation (also /new)
 /status         show the settings in use and where they come from
 /context        show how full the model's memory is
@@ -60,10 +76,21 @@ const HELP: &str = "\
 Ctrl-C stops the current reply or command.";
 
 fn main() -> ExitCode {
-    match run() {
+    let args = match args::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let json = args.json;
+    match run(args) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{e}");
+            if json {
+                println!("{}", json!({"type": "result", "is_error": true, "result": e}));
+            }
             ExitCode::FAILURE
         }
     }
@@ -73,8 +100,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     INTERRUPT.store(true, Ordering::Relaxed);
 }
 
-fn run() -> Result<ExitCode, String> {
-    let args = args::parse(std::env::args().skip(1))?;
+fn run(args: Args) -> Result<ExitCode, String> {
     if args.help {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
@@ -86,6 +112,9 @@ fn run() -> Result<ExitCode, String> {
     // Without a terminal to type in, there can only be one task.
     let piped = piped::is_piped();
     let single = args.print || piped;
+    if args.json && !single {
+        return Err("--output-format json only works with -p.".into());
+    }
     let home = std::env::home_dir().filter(|h| h.is_absolute()).ok_or("Could not find your home folder.")?;
     let config_path = home.join(CONFIG_FILE);
     let mut config = Config::load(&config_path)?;
@@ -111,6 +140,7 @@ fn run() -> Result<ExitCode, String> {
         let completion = Completion { project: project.clone(), personal: personal.clone() };
         Terminal::interactive(args.permissions, completion)?
     };
+    ui.quiet = args.json;
     let model = match config.model.clone() {
         Some(model) => {
             check_model(&client, &model)?;
@@ -147,14 +177,18 @@ fn run() -> Result<ExitCode, String> {
         command_timeout: Duration::from_secs(config.command_timeout),
         project: project.clone(),
         sessions: home.join(".local/share/llm-code/sessions"),
+        extra_prompt: args.extra_prompt,
+        step_limit: args.max_turns.unwrap_or(STEP_LIMIT),
     };
     let mut agent = Agent::new(client, options, &INTERRUPT, &mut ui);
-    if args.resume {
-        match agent.resume() {
+    match &args.resume {
+        Resume::None => {}
+        Resume::Latest => match agent.resume() {
             Ok(0) => ui.notice("No earlier conversation in this folder, so this is a new one."),
             Ok(n) => ui.notice(&format!("Continuing your last conversation ({n} messages).")),
             Err(e) => return Err(format!("Could not open the last conversation: {e}")),
-        }
+        },
+        Resume::Choose(wanted) => resume(&mut agent, &mut ui, wanted.as_deref(), !single)?,
     }
     if single {
         // Piped text alone is the task.
@@ -169,7 +203,21 @@ fn run() -> Result<ExitCode, String> {
             Some((name, arguments)) => Commands::load(&project, &personal).prompt(name, arguments)?,
             None => task,
         };
+        let started = Instant::now();
         let end = agent.turn_with(&task, &input, &mut ui).map_err(|e| e.to_string())?;
+        if args.json {
+            let result = json!({
+                "type": "result",
+                "is_error": end != End::Finished,
+                "result": agent.answer(),
+                "model": agent.model(),
+                "session_id": agent.session_id(),
+                "num_turns": agent.stats.replies,
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "usage": {"input_tokens": agent.stats.input_tokens, "output_tokens": agent.stats.output_tokens},
+            });
+            println!("{result}");
+        }
         return Ok(if end == End::Finished { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     let setup = Setup { project: &project, home: &home, personal: &personal, permissions: args.permissions };
@@ -282,6 +330,28 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
                 let now = agent.settings().think.as_ref().map_or("the model's default".into(), Think::to_string);
                 ui.say(&format!("Thinking: {now}."));
             }
+            "/diff" => match diff::changes(project) {
+                Ok(text) if text.is_empty() => ui.say("Nothing has changed since the last commit."),
+                Ok(text) => ui.diff(&text, MAX_DIFF_LINES),
+                Err(e) => ui.notice(&e),
+            },
+            "/resume" => {
+                let wanted = Some(rest.trim()).filter(|r| !r.is_empty());
+                if let Err(e) = resume(agent, ui, wanted, true) {
+                    ui.notice(&e);
+                }
+            }
+            "/init" => match ["AGENTS.md", "CLAUDE.md"].iter().find(|f| project.join(f).exists()) {
+                Some(file) => ui.notice(&format!("This project already has {file}. Ask for changes to it instead.")),
+                None => match agent.init(ui) {
+                    Ok(true) => {
+                        ui.say("AGENTS.md is used from the next start. Check it, and add your own rules, such as how you want code written.")
+                    }
+                    Ok(false) => {}
+                    Err(Error::Interrupted) => ui.notice("Stopped."),
+                    Err(e) => ui.notice(&e.to_string()),
+                },
+            },
             "/clear" | "/new" | "/reset" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
@@ -328,6 +398,42 @@ fn chat(agent: &mut Agent, ui: &mut Terminal, config: &mut Config, setup: Setup,
             }
         }
     }
+}
+
+/// Continues an earlier conversation: the one `wanted`, or the one the user picks.
+fn resume(agent: &mut Agent, ui: &mut Terminal, wanted: Option<&str>, can_ask: bool) -> Result<(), String> {
+    let list = agent.saved(MAX_SESSIONS).map_err(|e| format!("Could not read the saved conversations: {e}"))?;
+    if list.is_empty() {
+        return Err("There are no earlier conversations in this folder.".into());
+    }
+    let chosen = match wanted {
+        Some(wanted) => match session::find(&list, wanted) {
+            Some(saved) => saved,
+            None => {
+                return Err(format!("There is no conversation {wanted}. Choose from:\n{}", session::describe(&list)));
+            }
+        },
+        None if !can_ask => {
+            return Err(format!("Choose a conversation with --resume <number>:\n{}", session::describe(&list)));
+        }
+        None => {
+            ui.say(&visible(&session::describe(&list)));
+            loop {
+                match ui.input("Number (Enter for none): ") {
+                    Input::Line(l) if l.trim().is_empty() => return Ok(()),
+                    Input::Line(l) => {
+                        if let Some(saved) = session::find(&list, l.trim()) {
+                            break saved;
+                        }
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+    };
+    let count = agent.resume_from(chosen).map_err(|e| format!("Could not open that conversation: {e}"))?;
+    ui.notice(&format!("Continuing \"{}\" ({count} messages).", visible(&clip(chosen.first.trim(), 60))));
+    Ok(())
 }
 
 fn show_status(agent: &Agent, ui: &mut Terminal, config: &Config, setup: Setup) {

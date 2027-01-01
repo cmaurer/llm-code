@@ -12,13 +12,28 @@ pub enum Permissions {
     All,
 }
 
+/// Which earlier conversation to continue.
+#[derive(Debug, Default, PartialEq)]
+pub enum Resume {
+    #[default]
+    None,
+    Latest,
+    /// One from the list: its number or ID, or ask.
+    Choose(Option<String>),
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
     /// What to do first, or the only thing to do with `print`.
     pub task: Option<String>,
     pub print: bool,
     pub permissions: Permissions,
-    pub resume: bool,
+    pub resume: Resume,
+    /// Added to the system prompt.
+    pub extra_prompt: String,
+    pub max_turns: Option<usize>,
+    /// Print the result as JSON.
+    pub json: bool,
     pub model: Option<String>,
     pub url: Option<String>,
     pub context: Option<usize>,
@@ -31,7 +46,7 @@ pub struct Args {
 pub fn parse(list: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args::default();
     let mut tasks = Vec::new();
-    let mut list = list;
+    let mut list = list.peekable();
     while let Some(arg) = list.next() {
         if arg == "--" {
             tasks.extend(list.by_ref());
@@ -66,7 +81,26 @@ pub fn parse(list: impl Iterator<Item = String>) -> Result<Args, String> {
                     }
                 }
             }
-            "-c" | "--continue" => args.resume = true,
+            "-c" | "--continue" => args.resume = Resume::Latest,
+            "-r" | "--resume" => {
+                // The value is optional. Anything that is not a number or an ID is the task.
+                let is_id = |v: &String| {
+                    v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '-')
+                };
+                args.resume = Resume::Choose(inline.or_else(|| list.next_if(is_id)));
+            }
+            "--append-system-prompt" => args.extra_prompt = value()?,
+            "--max-turns" => match number(value()?)? {
+                0 => return Err("--max-turns must be at least 1.".into()),
+                n => args.max_turns = Some(n as usize),
+            },
+            "--output-format" => {
+                args.json = match value()?.as_str() {
+                    "text" => false,
+                    "json" => true,
+                    other => return Err(format!("There is no output format {other}. Use text or json.")),
+                }
+            }
             "-m" | "--model" => args.model = Some(value()?),
             "--url" => args.url = Some(value()?),
             "--context" => args.context = Some(number(value()?)? as usize),
@@ -108,6 +142,25 @@ mod tests {
         assert_eq!(read(&["-p", "--", "-v"]).unwrap().task.as_deref(), Some("-v"));
         assert_eq!(read(&["-p", "- a list"]).unwrap().task.as_deref(), Some("- a list"));
         assert!(read(&["-p", "fix", "it"]).unwrap_err().contains("quotes"));
+    }
+
+    #[test]
+    fn a_conversation_to_resume_is_optional() {
+        let some = |s: &str| Resume::Choose(Some(s.into()));
+        for (line, resume, task) in [
+            (&["-c"][..], Resume::Latest, None),
+            (&["-r"], Resume::Choose(None), None),
+            (&["-r", "2"], some("2"), None),
+            (&["-r", "0179-12", "go on"], some("0179-12"), Some("go on")),
+            (&["-r", "go on"], Resume::Choose(None), Some("go on")),
+            (&["-r", "-p"], Resume::Choose(None), None),
+            (&["--resume=2"], some("2"), None),
+        ] {
+            let args = read(line).unwrap();
+            assert_eq!((args.resume, args.task.as_deref()), (resume, task), "{line:?}");
+        }
+        assert!(read(&["--output-format", "stream-json"]).unwrap_err().contains("text or json"));
+        assert!(read(&["--max-turns", "0"]).is_err());
     }
 
     #[test]

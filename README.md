@@ -24,6 +24,7 @@ Ready-made binaries for macOS and Linux are attached to each
 
     llm-code "fix the failing test"    # start the chat with a task
     llm-code -c                        # continue the last conversation here
+    llm-code -r                        # choose an earlier conversation
     llm-code -p "explain src/main.rs"  # one task, then exit
     git diff | llm-code -p "review this"
     llm-code --help                    # all options
@@ -34,6 +35,10 @@ With `-p`, edits and commands are refused unless you allow them:
   commands still ask.
 - `--yes` allows both. Only use it where nothing important can break.
 
+For scripts, `--output-format json` prints the answer with details such as the
+session ID and token counts, `--max-turns 5` limits how long the model may work,
+and `--append-system-prompt "..."` adds instructions for that run.
+
 Names follow Claude Code where the meaning is the same, so
 `--dangerously-skip-permissions` works like `--yes`, for example.
 
@@ -43,6 +48,7 @@ In the chat:
   to look for it. Tab completes the path. Use `@"my file.md"` for spaces.
 - `!cargo test` runs a command yourself, without asking, and shows the model the
   result with your next message.
+- `/diff` shows what changed since the last Git commit.
 - `/undo` reverses the file edits of the last request that made any. Repeat it to
   go further back, until you exit. It does not reverse what commands did, and it
   changes nothing if one of the files was edited since.
@@ -50,6 +56,9 @@ In the chat:
   Your requests, the edited files and the latest exchange are kept. Say what
   matters most with, for example, `/compact the parser bug`.
 - `/think off` makes the model answer without thinking first, which is faster.
+- `/resume` lists earlier conversations in this folder to continue one of them.
+- `/init` lets the model write an `AGENTS.md` that describes your project, for use
+  in every later conversation. Check it, and add your own rules.
 - `/status` shows the settings in use, such as the model, context and thinking, and
   where each one comes from.
 - `/model` switches the model and makes it your default. Use `--model` to switch

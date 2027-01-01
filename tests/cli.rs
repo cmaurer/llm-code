@@ -195,3 +195,45 @@ fn accept_edits_still_refuses_commands() {
     assert!(out.status.success() && err.contains("Refused"), "{err}");
     assert!(dir.path().join("p/new.txt").exists() && !dir.path().join("p/ran").exists());
 }
+
+#[test]
+fn json_output_and_resuming_by_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = serve(vec![call("search", json!({"query": "x"})), text("The answer."), text("More."), text("Third.")]);
+    let base = ["-p", "-m", "tiny:1b", "--url", &fake.url];
+    let go = |more: &[&str]| run(&dir, &[&base[..], more].concat(), &[]);
+
+    let (out, err) = go(&["first", "--output-format", "json", "--append-system-prompt", "Be brief."]);
+    assert!(out.status.success(), "{err}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap(); // nothing else on stdout
+    assert_eq!((&result["result"], &result["is_error"]), (&json!("The answer."), &json!(false)));
+    assert_eq!((&result["num_turns"], &result["usage"]["input_tokens"]), (&json!(2), &json!(1000)));
+    let system = fake.chats.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(system.ends_with("\n\nBe brief."));
+
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    go(&["second"]);
+    let (out, err) = go(&["-r"]);
+    assert!(!out.status.success() && err.contains("1. second") && err.contains("2. first"), "{err}");
+    let (out, err) = go(&["-r", "2", "third"]);
+    assert!(out.status.success() && err.contains("Continuing \"first\""), "{err}");
+    assert!(fake.chats.lock().unwrap()[3]["messages"].to_string().contains("The answer."));
+    let id = result["session_id"].as_str().unwrap();
+    assert!(
+        go(&["-r", "9"]).1.contains("no conversation 9")
+            && dir.path().join(format!(".local/share/llm-code/sessions/{id}.jsonl")).exists()
+    );
+
+    let (out, _) = run(&dir, &["-p", "x", "-m", "gone", "--url", &fake.url, "--output-format", "json"], &[]);
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success() && result["is_error"] == true);
+}
+
+#[test]
+fn max_turns_stops_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = serve(vec![call("search", json!({"query": "a"})), call("search", json!({"query": "b"})), text("no")]);
+    let (out, err) = run(&dir, &["-p", "x", "-m", "tiny:1b", "--url", &fake.url, "--max-turns", "2"], &[]);
+    assert!(!out.status.success() && err.contains("2 steps"), "{err}");
+    assert_eq!(fake.chats.lock().unwrap().len(), 2);
+}

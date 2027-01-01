@@ -10,16 +10,17 @@ use serde_json::{Value, json};
 use crate::compact;
 use crate::config::{Settings, Think};
 use crate::context::{Meter, cleared_now, trim};
+use crate::init;
 use crate::mentions;
 use crate::message::{Message, ToolCall};
 use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
 use crate::request::{self, Request};
-use crate::session::Session;
+use crate::session::{self, Saved, Session};
 use crate::superseded;
 use crate::text::clip;
 use crate::tools::{Pending, Prepared, Toolbox, overview};
 
-const STEP_LIMIT: usize = 25;
+pub const STEP_LIMIT: usize = 25;
 const REPEAT_LIMIT: usize = 3;
 const MAX_INSTRUCTIONS: usize = 3_500;
 
@@ -71,6 +72,8 @@ pub struct Agent {
     allow_edits: bool,
     allow_commands: HashSet<String>,
     interrupt: &'static AtomicBool,
+    step_limit: usize,
+    pub stats: Stats,
     /// Files whose edits were undone since the last message.
     undone: Vec<String>,
 }
@@ -83,6 +86,18 @@ pub struct Options {
     pub project: PathBuf,
     /// Folder for saved conversations.
     pub sessions: PathBuf,
+    /// Added to the system prompt.
+    pub extra_prompt: String,
+    /// Replies of the model in one turn before asking whether to go on.
+    pub step_limit: usize,
+}
+
+/// What the work has taken so far.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub replies: usize,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
 }
 
 impl Agent {
@@ -98,13 +113,15 @@ impl Agent {
             toolbox: Toolbox::new(options.project.clone(), options.command_timeout, interrupt),
             meter: Meter::new(tools.to_string().len()),
             tools,
-            messages: vec![Message::system(system_prompt(&options.project, ui))],
+            messages: vec![Message::system(system_prompt(&options.project, &options.extra_prompt, ui))],
             project: options.project,
             sessions: options.sessions,
             session: None,
             allow_edits: false,
             allow_commands: HashSet::new(),
             interrupt,
+            step_limit: options.step_limit,
+            stats: Stats::default(),
             undone: Vec::new(),
         };
         agent.set_model(options.model, options.settings);
@@ -158,12 +175,34 @@ impl Agent {
 
     /// Continues the last conversation in this project. Returns its length.
     pub fn resume(&mut self) -> std::io::Result<usize> {
-        let Some((session, messages)) = Session::latest(&self.sessions, &self.project)? else { return Ok(0) };
+        match self.saved(1)?.first() {
+            Some(saved) => self.resume_from(saved),
+            None => Ok(0),
+        }
+    }
+
+    /// Continues a saved conversation. Returns its length.
+    pub fn resume_from(&mut self, saved: &Saved) -> std::io::Result<usize> {
+        let (session, messages) = Session::open(saved)?;
         let count = messages.len();
         self.clear();
         self.messages.extend(messages);
         self.session = Some(session);
         Ok(count)
+    }
+
+    /// Earlier conversations in this project, last used first.
+    pub fn saved(&self, limit: usize) -> std::io::Result<Vec<Saved>> {
+        session::list(&self.sessions, &self.project, limit)
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.id.as_str())
+    }
+
+    /// The model's answer to the last message, if it gave one.
+    pub fn answer(&self) -> &str {
+        self.messages.last().filter(|m| m.role == "assistant").map_or("", |m| m.content.trim())
     }
 
     /// Handles one message from the user.
@@ -196,8 +235,8 @@ impl Agent {
         let mut last: Option<ToolCall> = None;
         let mut repeats = 0;
         loop {
-            if steps == STEP_LIMIT {
-                if !ui.ask_continue(&format!("The model has taken {STEP_LIMIT} steps. Keep going?")) {
+            if steps == self.step_limit {
+                if !ui.ask_continue(&format!("The model has taken {steps} steps. Keep going?")) {
                     return Ok(End::Stopped);
                 }
                 steps = 0;
@@ -325,6 +364,41 @@ impl Agent {
         Ok(shown)
     }
 
+    /// Asks a question outside of the conversation, without tools. None if there
+    /// is no complete answer.
+    fn ask_once(&mut self, question: &[Message], show: bool, ui: &mut dyn Ui) -> Result<Option<String>, Error> {
+        ui.waiting();
+        let request = ChatRequest {
+            model: &self.model,
+            messages: question,
+            tools: &json!([]),
+            settings: &self.settings,
+            // The question takes up to half. Thinking counts as part of the reply.
+            max_reply: self.limit / 2,
+        };
+        let result = self.client.chat(&request, &mut |piece| match piece {
+            Piece::Text(t) if show => ui.text(t),
+            Piece::Text(_) => ui.waiting(),
+            Piece::Thinking => ui.thinking(),
+        });
+        ui.end_text();
+        let reply = result.map_err(|(e, _)| e)?;
+        Ok(Some(reply.content).filter(|c| !reply.cut_off && !c.trim().is_empty()))
+    }
+
+    /// Lets the model write instructions for this project, and the user approve
+    /// them. Returns whether the file was written.
+    pub fn init(&mut self, ui: &mut dyn Ui) -> Result<bool, Error> {
+        let question = init::question(&self.project, self.limit);
+        let Some(answer) = self.ask_once(&question, false, ui)? else {
+            return Err(Error::Api("The model did not write usable instructions.".into()));
+        };
+        self.toolbox.next_request();
+        let call = ToolCall::new("write_file", json!({"path": init::FILE, "content": init::unwrap(&answer)}));
+        self.run(&call, ui);
+        Ok(self.project.join(init::FILE).exists())
+    }
+
     /// Replaces the conversation with a summary the model writes, keeping the
     /// latest exchange. Changes nothing unless that worked. Returns the
     /// estimated tokens before and after, or None if there was no gain.
@@ -335,26 +409,11 @@ impl Agent {
             return Ok(None);
         }
         let question = compact::question(&self.messages[1..], focus, self.limit);
-        ui.waiting();
-        let request = ChatRequest {
-            model: &self.model,
-            messages: &question,
-            tools: &json!([]),
-            settings: &self.settings,
-            // The question takes up to a third. Thinking counts as part of the reply.
-            max_reply: self.limit / 2,
-        };
-        let result = self.client.chat(&request, &mut |piece| match piece {
-            Piece::Thinking => ui.thinking(),
-            Piece::Text(t) => ui.text(t),
-        });
-        ui.end_text();
-        let reply = result.map_err(|(e, _)| e)?;
-        if reply.cut_off || reply.content.trim().is_empty() {
+        let Some(summary) = self.ask_once(&question, true, ui)? else {
             return Err(Error::Api("The model did not write a usable summary.".into()));
-        }
+        };
         let mut messages = vec![self.messages[0].clone()];
-        messages.extend(compact::replacement(&self.messages[1..], &reply.content));
+        messages.extend(compact::replacement(&self.messages[1..], &summary));
         let after = self.meter.estimate(&messages);
         if after >= before {
             return Ok(None);
@@ -450,6 +509,9 @@ impl Agent {
             }
         };
         self.meter.calibrate(&self.messages, reply.prompt_tokens);
+        self.stats.replies += 1;
+        self.stats.input_tokens += reply.prompt_tokens;
+        self.stats.output_tokens += reply.reply_tokens;
         if !self.limit_known
             && let Ok(actual) = self.client.context_length(&self.model)
         {
@@ -535,7 +597,7 @@ impl Agent {
     }
 }
 
-fn system_prompt(project: &Path, ui: &mut dyn Ui) -> String {
+fn system_prompt(project: &Path, extra: &str, ui: &mut dyn Ui) -> String {
     let mut prompt = format!(
         "You are a coding agent working in a project folder on {}. You have no internet access.\n\
          - Use paths relative to the project folder, such as src/main.rs. Commands already run in that folder.\n\
@@ -562,6 +624,9 @@ fn system_prompt(project: &Path, ui: &mut dyn Ui) -> String {
         }
         prompt.push_str(&format!("\n\nProject instructions from {name}:\n{shown}"));
         break;
+    }
+    if !extra.trim().is_empty() {
+        prompt.push_str(&format!("\n\n{}", extra.trim()));
     }
     prompt
 }
