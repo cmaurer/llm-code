@@ -17,8 +17,8 @@ static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[\s(])(@(?:"[
 #[derive(Helper, Highlighter, Hinter, Validator)]
 pub struct Completion {
     pub project: PathBuf,
-    /// The folder with the user's own commands.
-    pub personal: PathBuf,
+    /// The user's home folder, which has their own commands.
+    pub home: PathBuf,
 }
 
 impl Completer for Completion {
@@ -36,7 +36,7 @@ impl Completion {
             return (open.start(), self.files(open.as_str()));
         }
         if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
-            let own = Commands::load(&self.project, &self.personal);
+            let own = Commands::load(&self.project, &self.home);
             let mut names: Vec<_> = BUILT_IN.iter().map(|n| format!("/{n}")).collect();
             names.extend(own.list.keys().map(|n| format!("/{n}")));
             names.retain(|n| n.starts_with(typed));
@@ -87,7 +87,7 @@ mod tests {
             fs::write(dir.path().join(f), "*.log\n").unwrap();
         }
         fs::write(commands.join("review.md"), "x").unwrap();
-        let c = Completion { project: dir.path().into(), personal: dir.path().join("none") };
+        let c = Completion { project: dir.path().into(), home: dir.path().join("none") };
         let get = |typed: &str| {
             let (start, found) = c.candidates(typed);
             (start, found.into_iter().map(|p| p.replacement).collect::<Vec<_>>())

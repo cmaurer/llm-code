@@ -104,7 +104,7 @@ pub fn list(folder: &Path, project: &Path, limit: usize) -> io::Result<Vec<Saved
             continue;
         }
         let asked: Vec<String> = lines
-            .filter(|m| m["role"] == "user" && m["content"] != crate::compact::OWN_COMMAND)
+            .filter(|m| m["role"] == "user" && !m["content"].as_str().is_some_and(crate::compact::is_own_command))
             .filter_map(|m| m["content"].as_str().map(String::from))
             .collect();
         let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();

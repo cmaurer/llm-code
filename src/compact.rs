@@ -8,7 +8,22 @@ use crate::request::{self, Request};
 use crate::text::clip;
 
 /// Starts the message that hands the model a command the user ran.
-pub const OWN_COMMAND: &str = "I ran a command myself. This is its result.";
+const OWN_COMMAND: &str = "I ran a command myself.";
+
+/// The message before the result of a command the user ran, and whether the
+/// model is to answer it.
+pub fn own_command(respond: bool) -> String {
+    let rest = if respond {
+        "Tell me briefly what its result means. Do not change anything yet."
+    } else {
+        "This is its result."
+    };
+    format!("{OWN_COMMAND} {rest}")
+}
+
+pub fn is_own_command(text: &str) -> bool {
+    text.starts_with(OWN_COMMAND)
+}
 
 const HEADING: &str = "Summary of our conversation so far. The full text was removed to save space.";
 const FILES: &str = "Files edited so far: ";
@@ -42,7 +57,7 @@ fn done(result: &str) -> bool {
 }
 
 fn is_request(m: &Message) -> bool {
-    m.role == "user" && m.content != OWN_COMMAND && !m.content.starts_with(HEADING)
+    m.role == "user" && !is_own_command(&m.content) && !m.content.starts_with(HEADING)
 }
 
 fn facts(messages: &[Message]) -> Facts {
@@ -161,7 +176,9 @@ pub fn replacement(messages: &[Message], summary: &str) -> Vec<Message> {
         vec![Message::user(text), Message::assistant("Understood. I will continue from this summary.", vec![])];
 
     if let Some(last) = messages.iter().rposition(is_request) {
-        let answer = messages[last..].iter().rfind(|m| m.role == "assistant" && !m.content.trim().is_empty());
+        // What follows a command of the user answers that command.
+        let own = messages[last..].iter().take_while(|m| !is_own_command(&m.content));
+        let answer = own.filter(|m| m.role == "assistant" && !m.content.trim().is_empty()).last();
         out.push(Message::user(clip(&messages[last].content, KEPT)));
         out.push(Message::assistant(answer.map_or(NO_ANSWER.into(), |m| clip(&m.content, KEPT)), vec![]));
     }
@@ -186,7 +203,7 @@ mod tests {
         m.extend(write("no.rs", "The user declined this, so it was not done."));
         m.extend(write("src/a.rs", "Updated src/a.rs"));
         m.push(Message::assistant("Fixed it.", vec![]));
-        m.push(Message::user(OWN_COMMAND));
+        m.push(Message::user(own_command(true)));
         m.extend(act("run_command", json!({"command": "cargo test"}), "Command failed (exit code 101).\nboom"));
         m.push(Message::user("why does it fail?"));
         m.push(Message::assistant("Because of X.", vec![]));
@@ -209,6 +226,16 @@ mod tests {
             assert!(text.contains(part), "{part} not in {text}");
         }
         assert!(!text.contains("no.rs") && !text.contains(OWN_COMMAND), "{text}");
+        assert_eq!((new[2].content.as_str(), new[3].content.as_str()), ("why does it fail?", "Because of X."));
+    }
+
+    #[test]
+    fn an_answer_to_the_users_command_is_not_the_answer_to_the_request() {
+        let mut m = chat();
+        m.push(Message::user(own_command(true)));
+        m.extend(act("run_command", json!({"command": "ls"}), "a"));
+        m.push(Message::assistant("There is one file.", vec![]));
+        let new = replacement(&m, "s");
         assert_eq!((new[2].content.as_str(), new[3].content.as_str()), ("why does it fail?", "Because of X."));
     }
 

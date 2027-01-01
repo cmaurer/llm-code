@@ -10,7 +10,7 @@ use crate::message::Message;
 use crate::text::{clean, clip};
 use crate::tools;
 
-pub const FILE: &str = "AGENTS.md";
+pub const FILE: &str = "CLAUDE.md";
 
 const DOCUMENTS: [(&str, usize); 11] = [
     ("README.md", 2_500),

@@ -65,6 +65,7 @@ impl World {
             settings: Settings::default(),
             command_timeout: Duration::from_secs(5),
             project: self.dir.path().join("p").canonicalize().unwrap(),
+            home: self.dir.path().into(),
             sessions: self.dir.path().join("s"),
             extra_prompt: String::new(),
             step_limit: 25,
@@ -259,13 +260,13 @@ fn project_instructions_and_prompt_size() {
     // Small models garble long absolute paths, so they are never given one.
     let first = w.fake.chats.lock().unwrap()[0].to_string();
     assert!(!first.contains(w.dir.path().file_name().unwrap().to_str().unwrap()));
-    fs::write(w.dir.path().join("p/CLAUDE.md"), "claude rules").unwrap();
-    fs::write(w.dir.path().join("p/AGENTS.md"), format!("agent rules {}", "x".repeat(9000))).unwrap();
+    fs::write(w.dir.path().join("p/CLAUDE.md"), format!("claude rules {}", "x".repeat(9000))).unwrap();
+    fs::write(w.dir.path().join("p/AGENTS.md"), "agent rules").unwrap();
     w.agent().turn("x", &mut w.ui).unwrap();
     let chats = w.fake.chats.lock().unwrap();
     let system = chats[1]["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("agent rules") && !system.contains("claude rules") && system.len() < 5_500);
-    assert!(w.ui.notices.contains("AGENTS.md is long"));
+    assert!(system.contains("claude rules") && !system.contains("agent rules") && system.len() < 5_500);
+    assert!(w.ui.notices.contains("CLAUDE.md is long"));
 }
 
 #[test]
@@ -338,12 +339,31 @@ fn too_many_mentions_leave_room() {
 fn the_users_own_commands_are_shared_with_the_model() {
     let mut w = World::new(vec![text("ok")], &[]);
     let mut a = w.agent();
-    let shown = a.shell("echo hello; exit 3", &mut w.ui).unwrap();
+    let shown = a.shell("echo hello; exit 3", false, &mut w.ui).unwrap();
     assert!(shown.contains("hello") && shown.contains("exit code 3"), "{shown}");
     a.turn("why?", &mut w.ui).unwrap();
     assert_eq!(w.ui.asked, 0); // typed by the user, so no approval
     let sent = w.fake.chats.lock().unwrap()[0]["messages"].to_string();
     assert!(sent.contains("echo hello; exit 3") && sent.contains("Command failed (exit code 3)."), "{sent}");
+}
+
+#[test]
+fn the_model_responds_to_a_command_of_the_user() {
+    // It may look at a file first, but stops after the explanation.
+    let tools = json!([{"function": {"name": "run_command", "arguments": {"command": "echo again"}}}]);
+    let both = Script::Stream(vec![
+        json!({"message": {"role": "assistant", "content": "It printed hello.", "tool_calls": tools}, "done": false}),
+        done(),
+    ]);
+    let read = call("read_file", json!({"path": "a.txt"}));
+    let mut w = World::new(vec![read, both, text("ok")], &[]);
+    let mut a = w.agent();
+    a.shell("echo hello", true, &mut w.ui).unwrap();
+    assert_eq!(a.respond(&mut w.ui).unwrap(), End::Finished);
+    assert_eq!((w.ui.shown.as_str(), w.ui.asked), ("It printed hello.", 0));
+    a.turn("thanks", &mut w.ui).unwrap();
+    let sent = w.fake.chats.lock().unwrap()[2]["messages"].to_string();
+    assert!(sent.contains("It printed hello.") && sent.matches("echo hello").count() == 1, "{sent}");
 }
 
 fn long_chat(ending: Vec<Script>) -> (World, Agent) {
@@ -420,7 +440,7 @@ fn a_model_that_cannot_think_still_works() {
 fn init_writes_instructions_only_if_approved() {
     let answer = || text("```markdown\n# Shop\nRun `make`.\n```");
     let mut w = World::new(vec![answer(), answer(), text(" ")], &[Approval::No, Approval::Yes]);
-    let file = w.dir.path().join("p/AGENTS.md");
+    let file = w.dir.path().join("p/CLAUDE.md");
     let mut a = w.agent();
     let before = a.usage().0;
     assert!(!a.init(&mut w.ui).unwrap() && !file.exists());

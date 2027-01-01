@@ -11,13 +11,14 @@ use crate::compact;
 use crate::config::{Settings, Think};
 use crate::context::{Meter, cleared_now, trim};
 use crate::init;
+use crate::instructions;
 use crate::mentions;
 use crate::message::{Message, ToolCall};
 use crate::ollama::{ChatRequest, Client, Error, Piece, Reply};
 use crate::request::{self, Request};
 use crate::session::{self, Saved, Session};
 use crate::superseded;
-use crate::text::clip;
+use crate::text::{clip, visible};
 use crate::tools::{Pending, Prepared, Toolbox, overview};
 
 pub const STEP_LIMIT: usize = 25;
@@ -66,6 +67,8 @@ pub struct Agent {
     tools: Value,
     messages: Vec<Message>,
     meter: Meter,
+    /// The instruction files in use.
+    pub instructions: Vec<String>,
     project: PathBuf,
     sessions: PathBuf,
     session: Option<Session>,
@@ -84,6 +87,8 @@ pub struct Options {
     pub command_timeout: Duration,
     /// Canonical project folder.
     pub project: PathBuf,
+    /// The user's home folder, for their own instructions.
+    pub home: PathBuf,
     /// Folder for saved conversations.
     pub sessions: PathBuf,
     /// Added to the system prompt.
@@ -103,6 +108,8 @@ pub struct Stats {
 impl Agent {
     pub fn new(client: Client, options: Options, interrupt: &'static AtomicBool, ui: &mut dyn Ui) -> Self {
         let tools = request::definitions();
+        let found = instructions::load(&options.project, &options.home, MAX_INSTRUCTIONS);
+        found.notices.iter().for_each(|n| ui.notice(&visible(n)));
         let mut agent = Self {
             client,
             model: String::new(),
@@ -113,7 +120,8 @@ impl Agent {
             toolbox: Toolbox::new(options.project.clone(), options.command_timeout, interrupt),
             meter: Meter::new(tools.to_string().len()),
             tools,
-            messages: vec![Message::system(system_prompt(&options.project, &options.extra_prompt, ui))],
+            messages: vec![Message::system(system_prompt(&options.project, &found.text, &options.extra_prompt))],
+            instructions: found.names,
             project: options.project,
             sessions: options.sessions,
             session: None,
@@ -231,6 +239,19 @@ impl Agent {
         };
         self.push(Message::user(&input), ui);
         self.attach(typed, ui);
+        self.work(false, ui)
+    }
+
+    /// Lets the model answer a command the user ran with `shell`.
+    pub fn respond(&mut self, ui: &mut dyn Ui) -> Result<End, Error> {
+        self.trim_noted = false;
+        self.toolbox.next_request();
+        self.work(true, ui)
+    }
+
+    /// Asks the model and runs its tools until it has answered. With `explain`,
+    /// the first text is the answer, even if the model wants to go on.
+    fn work(&mut self, explain: bool, ui: &mut dyn Ui) -> Result<End, Error> {
         let mut steps = 0;
         let mut last: Option<ToolCall> = None;
         let mut repeats = 0;
@@ -254,6 +275,9 @@ impl Agent {
                 }
             }
             let empty = content.trim().is_empty();
+            if explain && !empty {
+                calls.clear();
+            }
             if !(empty && calls.is_empty()) {
                 self.push(Message::assistant(content, calls.clone()), ui);
             }
@@ -354,11 +378,12 @@ impl Agent {
         Ok(done)
     }
 
-    /// Runs a command the user typed, and lets the model see the result with the
-    /// next message. Returns the output to show.
-    pub fn shell(&mut self, command: &str, ui: &mut dyn Ui) -> Result<String, String> {
+    /// Runs a command the user typed, and adds the result to the
+    /// conversation. Returns the output to show. With `respond`, the model is
+    /// asked to answer, which the function `respond` starts.
+    pub fn shell(&mut self, command: &str, respond: bool, ui: &mut dyn Ui) -> Result<String, String> {
         let (shown, result) = self.toolbox.commit(Pending::Run { command: command.into() })?;
-        self.push(Message::user(compact::OWN_COMMAND), ui);
+        self.push(Message::user(compact::own_command(respond)), ui);
         self.push(Message::assistant("", vec![ToolCall::new("run_command", json!({"command": command}))]), ui);
         self.push(Message::tool("run_command", result), ui);
         Ok(shown)
@@ -597,7 +622,7 @@ impl Agent {
     }
 }
 
-fn system_prompt(project: &Path, extra: &str, ui: &mut dyn Ui) -> String {
+fn system_prompt(project: &Path, instructions: &str, extra: &str) -> String {
     let mut prompt = format!(
         "You are a coding agent working in a project folder on {}. You have no internet access.\n\
          - Use paths relative to the project folder, such as src/main.rs. Commands already run in that folder.\n\
@@ -616,15 +641,7 @@ fn system_prompt(project: &Path, extra: &str, ui: &mut dyn Ui) -> String {
     } else {
         prompt.push_str(&format!("\n\nFiles in the project when this chat started:\n{files}"));
     }
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let Ok(text) = std::fs::read_to_string(project.join(name)) else { continue };
-        let shown = clip(text.trim(), MAX_INSTRUCTIONS);
-        if shown.len() < text.trim().len() {
-            ui.notice(&format!("{name} is long, so only the first {MAX_INSTRUCTIONS} characters are used."));
-        }
-        prompt.push_str(&format!("\n\nProject instructions from {name}:\n{shown}"));
-        break;
-    }
+    prompt.push_str(instructions);
     if !extra.trim().is_empty() {
         prompt.push_str(&format!("\n\n{}", extra.trim()));
     }

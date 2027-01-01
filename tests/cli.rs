@@ -91,11 +91,14 @@ fn saved_commands_become_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let personal = dir.path().join(".config/llm-code/commands");
     let project = dir.path().join("p/.llm-code/commands");
-    fs::create_dir_all(&personal).unwrap();
-    fs::create_dir_all(&project).unwrap();
-    fs::write(personal.join("review.md"), "personal").unwrap();
-    fs::write(project.join("review.md"), "---\ndescription: Review\n---\nReview $1 for $2.\n").unwrap();
-    let fake = serve(vec![text("ok")]);
+    let claude = dir.path().join(".claude/skills/explain");
+    for folder in [&personal, &project, &claude] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(claude.join("SKILL.md"), "Explain $ARGUMENTS.").unwrap();
+    fs::write(dir.path().join(".claude/CLAUDE.md"), "Be kind.").unwrap();
+    fs::write(project.join("review.md"), "---\ndescription: Review\n---\nReview $0 for $1.\n").unwrap();
+    let fake = serve(vec![text("ok"), text("ok")]);
     let args = |task| ["-p", task, "-m", "tiny:1b", "--url", &fake.url].map(String::from);
     let run = |task| {
         let args = args(task);
@@ -104,6 +107,11 @@ fn saved_commands_become_the_prompt() {
     let (out, err) = run("/review src/a.rs \"unsafe code\"");
     assert!(out.status.success(), "{err}");
     assert_eq!(fake.chats.lock().unwrap()[0]["messages"][1]["content"], "Review src/a.rs for unsafe code.");
+    let (out, err) = run("/explain this");
+    assert!(out.status.success(), "{err}");
+    let sent = fake.chats.lock().unwrap()[1]["messages"].clone();
+    assert_eq!(sent[1]["content"], "Explain this.");
+    assert!(sent[0]["content"].as_str().unwrap().contains("Be kind."));
     let (out, err) = run("/revew x");
     assert!(!out.status.success() && err.contains("Unknown command /revew") && err.contains("/review"), "{err}");
 }
