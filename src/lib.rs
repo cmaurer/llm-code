@@ -10,6 +10,7 @@ pub mod config;
 pub mod context;
 pub mod edit;
 pub mod http;
+pub mod info;
 pub mod mentions;
 pub mod message;
 pub mod ollama;

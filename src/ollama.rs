@@ -50,8 +50,16 @@ pub struct ModelInfo {
     pub cloud: bool,
     /// The thinking settings it accepts. Empty if it does not say.
     pub thinking: Vec<Value>,
-    /// The temperature its author chose.
-    pub temperature: Option<f64>,
+    /// The one it uses if none is set.
+    pub thinking_default: Option<Value>,
+    /// The options its author chose, such as the temperature.
+    pub parameters: Vec<(String, String)>,
+}
+
+impl ModelInfo {
+    pub fn temperature(&self) -> Option<f64> {
+        self.parameters.iter().find(|(name, _)| name == "temperature").and_then(|(_, value)| value.parse().ok())
+    }
 }
 
 pub enum Piece<'a> {
@@ -100,13 +108,18 @@ impl Client {
         let tools = reply["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v == "tools"));
         let thinking = reply["thinking"]["values"].as_array().cloned().unwrap_or_default();
         // One setting per line: a name, spaces, and a value.
-        let parameters = reply["parameters"].as_str().unwrap_or("");
-        let temperature = parameters
-            .lines()
+        let parameters = reply["parameters"].as_str().unwrap_or("").lines();
+        let parameters = parameters
             .filter_map(|l| l.trim().split_once(char::is_whitespace))
-            .find(|(name, _)| *name == "temperature")
-            .and_then(|(_, value)| value.trim().parse().ok());
-        Ok(ModelInfo { tools, thinking, temperature, cloud: cloud_name(model) || is_remote(&reply) })
+            .map(|(name, value)| (name.to_string(), value.trim().to_string()))
+            .collect();
+        Ok(ModelInfo {
+            tools,
+            thinking,
+            thinking_default: reply["thinking"].get("default").cloned(),
+            parameters,
+            cloud: cloud_name(model) || is_remote(&reply),
+        })
     }
 
     /// The context size Ollama really gave a loaded model.
