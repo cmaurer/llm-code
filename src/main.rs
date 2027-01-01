@@ -8,11 +8,14 @@ use llm_code::commands::{self, Commands};
 use llm_code::complete::Completion;
 use llm_code::config::{self, Config, Settings, Think};
 use llm_code::http::Address;
+use llm_code::info;
 use llm_code::ollama::{Client, Error};
 use llm_code::text::visible;
 use llm_code::ui::{Input, Terminal};
 
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+const CONFIG_FILE: &str = ".config/llm-code/config.toml";
 
 const USAGE: &str = "\
 llm-code: an offline coding agent powered by local Ollama models
@@ -42,6 +45,7 @@ const HELP: &str = "\
 /think [on|off] let the model think first or not, until you exit
 /compact [note] shorten the conversation to a summary; the note says what matters
 /clear          start a new conversation
+/info           show the settings in use and where they come from
 /context        show how full the model's memory is
 /help           show this help
 /exit           leave (or Ctrl-D)
@@ -109,7 +113,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 fn run() -> Result<ExitCode, String> {
     let Some(args) = parse_args()? else { return Ok(ExitCode::SUCCESS) };
     let home = std::env::home_dir().filter(|h| h.is_absolute()).ok_or("Could not find your home folder.")?;
-    let config_path = home.join(".config/llm-code/config.toml");
+    let config_path = home.join(CONFIG_FILE);
     let mut config = Config::load(&config_path)?;
     let saved_model = config.model.is_some();
     config.model = args.model.or(config.model);
@@ -265,13 +269,14 @@ fn chat(
                     config.chosen.think = Some(think.clone());
                     agent.set_think(Some(think));
                 }
-                let now = agent.think().map_or("the model's default".into(), Think::to_string);
+                let now = agent.settings().think.as_ref().map_or("the model's default".into(), Think::to_string);
                 ui.say(&format!("Thinking: {now}."));
             }
             "/clear" => {
                 agent.clear();
                 ui.say("Started a new conversation.");
             }
+            "/info" => show_info(agent, ui, config, project, home, yes),
             "/context" => show_usage(agent, ui),
             "/model" => {
                 let chosen = match rest.trim() {
@@ -309,6 +314,34 @@ fn chat(
                 show_usage(agent, ui);
             }
         }
+    }
+}
+
+fn show_info(agent: &Agent, ui: &mut Terminal, config: &Config, project: &Path, home: &Path, yes: bool) {
+    let (used, limit) = agent.usage();
+    let info = agent.client().show(agent.model()).ok();
+    let mut rows = info::model_settings(config, agent.model(), agent.settings(), limit, info.as_ref());
+    let approvals = match agent.approved() {
+        _ if yes => "edits and commands run without asking  (--yes)".into(),
+        (false, 0) => "asks before edits and commands".into(),
+        (edits, commands) => {
+            let edits = if edits { "edits run without asking" } else { "asks before edits" };
+            format!("{edits}; {commands} commands always allowed until you exit")
+        }
+    };
+    let file = home.join(CONFIG_FILE);
+    let missing = if file.exists() { "" } else { "  (not created yet)" };
+    let mut add = |name: &str, value: String| rows.push((name.into(), value));
+    add("in use", format!("about {used} of {limit} tokens"));
+    add("approvals", approvals);
+    add("command_timeout", format!("{} seconds", config.command_timeout));
+    add("ollama_url", config.ollama_url.clone());
+    add("project", project.display().to_string());
+    add("settings file", format!("{}{missing}", file.display()));
+    add("version", env!("CARGO_PKG_VERSION").into());
+    ui.say(&visible(&info::table(&rows)));
+    if info.is_none() {
+        ui.notice("Ollama did not answer, so the model's own settings are missing here.");
     }
 }
 
@@ -356,7 +389,7 @@ fn check_model(client: &Client, model: &str) -> Result<(), String> {
 fn settings_for(client: &Client, config: &Config, model: &str, ui: &mut Terminal) -> Settings {
     let mut settings = config.settings(model);
     let info = client.show(model).ok();
-    settings.limit_temperature(info.as_ref().and_then(|i| i.temperature));
+    settings.limit_temperature(info.as_ref().and_then(|i| i.temperature()));
     if let Some(think) = &settings.think
         && let Some(problem) = info.and_then(|i| think.problem(&i.thinking))
     {

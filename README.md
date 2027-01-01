@@ -41,6 +41,8 @@ In the chat:
   Your requests, the edited files and the latest exchange are kept. Say what
   matters most with, for example, `/compact the parser bug`.
 - `/think off` makes the model answer without thinking first, which is faster.
+- `/info` shows the settings in use, such as the model, context and thinking, and
+  where each one comes from.
 - `/model`, `/clear`, `/context`, `/help` and `/exit` do what they say.
 - Ctrl-C stops the current reply or command.
 

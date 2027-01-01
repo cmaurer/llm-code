@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 const DEFAULT_CONTEXT: usize = 8192;
 /// Small models make more mistakes in code and tool calls above this.
-const MAX_TEMPERATURE: f64 = 0.2;
+pub const MAX_TEMPERATURE: f64 = 0.2;
 
 /// A length of time as Ollama reads it, such as 30m or 1h30m.
 static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?(\d+(\.\d+)?(ms|s|m|h))+$").unwrap());
@@ -203,13 +203,22 @@ impl Config {
         Ok(())
     }
 
+    /// The levels that apply to `model`, later ones winning.
+    fn levels(&self, model: &str) -> [(ModelConfig, &'static str); 3] {
+        let full = |name: &str| if name.contains(':') { name.to_string() } else { format!("{name}:latest") };
+        let own = self.models.iter().find(|(name, _)| full(name) == full(model)).map(|(_, m)| m.clone());
+        [
+            (self.general(), "general settings"),
+            (own.unwrap_or_default(), "settings for this model"),
+            (self.chosen.clone(), "chosen for this run"),
+        ]
+    }
+
     /// What to use for `model`: first what was chosen for this run, then its own
     /// section, then the general settings.
     pub fn settings(&self, model: &str) -> Settings {
-        let full = |name: &str| if name.contains(':') { name.to_string() } else { format!("{name}:latest") };
-        let own = self.models.iter().find(|(name, _)| full(name) == full(model)).map(|(_, m)| m.clone());
         let mut settings = Settings::default();
-        for level in [self.general(), own.unwrap_or_default(), self.chosen.clone()] {
+        for (level, _) in self.levels(model) {
             settings.context = level.context.unwrap_or(settings.context);
             settings.think = level.think.or(settings.think);
             settings.keep_alive = level.keep_alive.or(settings.keep_alive);
@@ -219,9 +228,18 @@ impl Config {
         }
         settings
     }
+
+    /// Where a setting for `model` comes from. None if the user did not set it.
+    pub fn source(&self, model: &str, is_set: impl Fn(&ModelConfig) -> bool) -> Option<&'static str> {
+        self.levels(model).into_iter().rev().find(|(level, _)| is_set(level)).map(|(_, source)| source)
+    }
 }
 
 impl ModelConfig {
+    pub fn sets_option(&self, name: &str) -> bool {
+        json!(self.options).get(name).is_some()
+    }
+
     fn check(&self) -> Result<(), String> {
         let o = &self.options;
         if self.context.is_some_and(|c| c < 2048) {

@@ -128,8 +128,13 @@ impl Agent {
         self.toolbox.fit_context(self.limit);
     }
 
-    pub fn think(&self) -> Option<&Think> {
-        self.settings.think.as_ref()
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// What runs without asking: all edits, and how many commands.
+    pub fn approved(&self) -> (bool, usize) {
+        (self.allow_edits, self.allow_commands.len())
     }
 
     pub fn set_think(&mut self, think: Option<Think>) {
